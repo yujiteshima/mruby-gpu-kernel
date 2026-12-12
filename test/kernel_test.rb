@@ -433,6 +433,24 @@ assert_true("65,536 elements, with other arrays around the short one: only its o
 assert_raise("a kernel compiled from GLSL for float32 refuses a UInt8 -> TypeError", TypeError) do
   GPU::Kernel.compile(GPU.kernel_source { |x, y| x + y }, 2, 0).call(f64, b64)
 end
+# On main these ran and returned garbage: a kernel counted elements as
+# bytes / 4 and wrote a one-dimensional float32 result into the input's class.
+assert_near("Int32.dot(Int32) is 14", 14.0, GPU::Int32[1, 2, 3].dot(GPU::Int32[1, 2, 3]))
+assert_near("sum { } over a UInt8 is 10", 10.0, GPU::UInt8[1, 2, 3, 4].sum { |x| x })
+assert_true("map over an Int32 is an Int32 of the values",
+            begin
+              r = GPU::Int32[1, 2, 3, 4].map { |x| x * 2 }
+              r.class == GPU::Int32 && r.shape == [4] && r.to_a == [2, 4, 6, 8]
+            end)
+assert_true("map over a UInt8 of 8 elements keeps its 8 elements",
+            begin
+              r = GPU::UInt8[1, 2, 3, 4, 5, 6, 7, 8].map { |x| x + 1 }
+              r.class == GPU::UInt8 && r.shape == [8] && r.to_a == [2, 3, 4, 5, 6, 7, 8, 9]
+            end)
+assert_raise_with("map2 of [1, 3] with [3, 1] -> GPU::ShapeError: broadcasting is GPU.fuse's",
+                  GPU::ShapeError, "[1, 3]", "[3, 1]") do
+  GPU::SFloat[[1, 2, 3]].map2(GPU::SFloat[[1], [2], [3]]) { |x, y| x + y }
+end
 assert_near("dot of two SFloat still works", 64.0, f64.dot(GPU::SFloat.new(64).fill(1)))
 assert_raise("dot needs one shape, as in NumPy: [3] with [1, 3] -> GPU::ShapeError", GPU::ShapeError) do
   GPU::SFloat[1, 2, 3].dot(GPU::SFloat[[1, 2, 3]])
