@@ -1,0 +1,4 @@
+[package]
+name = "gpu"
+version = "0.0.1"
+sources = ["native/*.c"]

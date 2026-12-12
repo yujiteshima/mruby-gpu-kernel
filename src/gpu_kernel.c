@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Matches GPU::Kernel::REDUCE in mrblib/gpu_kernel.rb. */
@@ -103,24 +104,14 @@ static uint8_t *read_file(const char *path, size_t *size) {
 
 /* ---- mruby surface ---- */
 
-/* GLSL source -> a GPU::Kernel of class `klass`, whose layout is `inputs` + 1
- * storage buffers and `words` 32-bit words of push constants.
+/* GLSL source -> SPIR-V, by glslangValidator. The caller frees the result.
  *
  * Raises GPU::CompileError carrying glslang's own output, so a bad block reads
  * like a Ruby error rather than a silent failure. The class is
  * mruby-gpu-runtime's, a GPU::Error.
- *
- * Starts the device if nothing has used the GPU yet.
  */
-static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
-                                const char *src, mrb_int src_len,
-                                int inputs, int reduce, int words, int fused,
-                                mrb_int in_dtypes, mrb_int out_dtype, int shape) {
-  if (out_dtype < 0 || out_dtype >= GPU_RT_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown dtype codes %i and %i", in_dtypes, out_dtype);
-  }
+static uint8_t *glsl_to_spirv(mrb_state *mrb, const char *src, mrb_int src_len, size_t *size) {
   struct RClass *cerr = gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE);
-  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
 
   const char *tmpdir = getenv("TMPDIR");
   if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
@@ -149,8 +140,24 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
 
   if (rc != 0) {
     uint8_t *log = read_file(log_path, NULL);
-    mrb_value msg = mrb_str_new_cstr(mrb, log ? (const char *)log
-      : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+    mrb_value msg;
+    if (rc != -1 && WIFEXITED(rc) && (WEXITSTATUS(rc) == 126 || WEXITSTATUS(rc) == 127)) {
+      /* The shell's status for a command it could not find or run. Without
+       * this the message would be the shell's alone ("sh: ...: not found"). */
+      msg = mrb_str_new_lit(mrb, "this kernel must be compiled when the program runs, and "
+                                 "the GLSL compiler could not be run (");
+      mrb_str_cat_cstr(mrb, msg, glslang);
+      mrb_str_cat_lit(mrb, msg, "): install glslang (glslangValidator on PATH), name the compiler "
+                                "with GLSLANG=, or compile the kernel when the program is built "
+                                "(GPU.precompile)");
+      if (log && *log) {
+        mrb_str_cat_lit(mrb, msg, "\n");
+        mrb_str_cat_cstr(mrb, msg, (const char *)log);
+      }
+    } else {
+      msg = mrb_str_new_cstr(mrb, log ? (const char *)log
+        : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+    }
     free(log);
     remove(comp_path);
     remove(log_path);
@@ -158,14 +165,38 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, cerr, msg));
   }
 
-  size_t spv_size = 0;
-  uint8_t *spv = read_file(spv_path, &spv_size);
+  uint8_t *spv = read_file(spv_path, size);
   remove(comp_path);
   remove(log_path);
   remove(spv_path);
   if (!spv) {
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, cerr, mrb_str_new_cstr(mrb,
       "glslangValidator reported success but its SPIR-V output could not be read")));
+  }
+  return spv;
+}
+
+/* GLSL source -> a GPU::Kernel of class `klass`, whose layout is `inputs` + 1
+ * storage buffers and `words` 32-bit words of push constants.
+ *
+ * `spirv` is the source's SPIR-V when a build step made it (GPU.precompile);
+ * when it is NULL the source is compiled here, by glslangValidator.
+ *
+ * Starts the device if nothing has used the GPU yet.
+ */
+static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
+                                const char *src, mrb_int src_len,
+                                const uint8_t *spirv, size_t spirv_size,
+                                int inputs, int reduce, int words, int fused,
+                                mrb_int in_dtypes, mrb_int out_dtype, int shape) {
+  if (out_dtype < 0 || out_dtype >= GPU_RT_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown dtype codes %i and %i", in_dtypes, out_dtype);
+  }
+  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
+
+  uint8_t *compiled = NULL;
+  if (!spirv) {
+    spirv = compiled = glsl_to_spirv(mrb, src, src_len, &spirv_size);
   }
 
   /* (a, out) or (a, b, out) with { uint n; } as push constants; a fused
@@ -180,17 +211,21 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
     .push_constant_size = (uint32_t)words * sizeof(uint32_t)
   };
   gpu_rt_error err;
-  gpu_rt_pipeline *pipeline = gpu_rt_pipeline_create(mrb, ctx, spv, spv_size, &layout,
+  gpu_rt_pipeline *pipeline = gpu_rt_pipeline_create(mrb, ctx, spirv, spirv_size, &layout,
                                                      fused ? "fuse" : "kernel", &err);
-  free(spv);
   if (!pipeline) {
     char msg[256];
     snprintf(msg, sizeof(msg),
-      "SPIR-V compiled but the compute pipeline could not be created: "
-      "%s failed: %s (VkResult %d)", err.operation, err.reason, (int)err.vk_result);
+      "%s but the compute pipeline could not be created: "
+      "%s failed: %s (VkResult %d)",
+      compiled ? "SPIR-V compiled" : "the SPIR-V was made when the program was built",
+      err.operation, err.reason, (int)err.vk_result);
+    free(compiled);
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, gpu_rt_error_class(mrb, err.kind),
                                        mrb_str_new_cstr(mrb, msg)));
   }
+
+  free(compiled);
 
   GpuKernel *k = (GpuKernel *)mrb_malloc(mrb, sizeof(GpuKernel));
   k->pipeline = pipeline;
@@ -230,7 +265,7 @@ static mrb_value kernel_s_compile(mrb_state *mrb, mrb_value self) {
   if (reduce < REDUCE_NONE || reduce > REDUCE_MAX) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown reduction code %i", reduce);
   }
-  return compile_kernel(mrb, mrb_class_ptr(self), src, src_len,
+  return compile_kernel(mrb, mrb_class_ptr(self), src, src_len, NULL, 0,
                         (int)inputs, (int)reduce, shape ? KERNEL_SHAPE_WORDS : 1, 0,
                         in_dtypes, out_dtype, shape ? 1 : 0);
 }
@@ -726,7 +761,31 @@ static mrb_value kernel_s_compile_fused(mrb_state *mrb, mrb_value self) {
       "a fused kernel takes 1 to %d arrays and 1 to %d words of push constants, got %i and %i",
       FUSE_MAX_ARGS, FUSE_MAX_WORDS, arrays, words);
   }
+  return compile_kernel(mrb, mrb_class_ptr(self), src, src_len, NULL, 0,
+                        (int)arrays, REDUCE_NONE, (int)words, 1, 0, out_dtype, 0);
+}
+
+/* GPU::Kernel.load_fused(glsl_source, spirv, arrays, words, out_dtype) ->
+ * GPU::Kernel, for GPU.fused_kernel when GPU.precompile named the SPIR-V of
+ * the source. As compile_fused, without glslangValidator. The runtime copies
+ * the SPIR-V and refuses what is not a whole number of 32-bit words; the
+ * device validates the rest when it creates the pipeline. */
+static mrb_value kernel_s_load_fused(mrb_state *mrb, mrb_value self) {
+  const char *src, *spirv;
+  mrb_int src_len, spirv_len, arrays, words, out_dtype = 0;
+  mrb_get_args(mrb, "ssii|i", &src, &src_len, &spirv, &spirv_len, &arrays, &words, &out_dtype);
+  if (arrays < 1 || arrays > FUSE_MAX_ARGS || words < 1 || words > FUSE_MAX_WORDS) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR,
+      "a fused kernel takes 1 to %d arrays and 1 to %d words of push constants, got %i and %i",
+      FUSE_MAX_ARGS, FUSE_MAX_WORDS, arrays, words);
+  }
+  /* 0x07230203 in either byte order is how SPIR-V starts. */
+  if (spirv_len < 20 || spirv_len % 4 != 0 ||
+      (memcmp(spirv, "\x03\x02\x23\x07", 4) != 0 && memcmp(spirv, "\x07\x23\x02\x03", 4) != 0)) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "the precompiled kernel is not SPIR-V (%i bytes)", spirv_len);
+  }
   return compile_kernel(mrb, mrb_class_ptr(self), src, src_len,
+                        (const uint8_t *)spirv, (size_t)spirv_len,
                         (int)arrays, REDUCE_NONE, (int)words, 1, 0, out_dtype, 0);
 }
 
@@ -743,6 +802,7 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_ARG(3, 3));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
   mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));
+  mrb_define_class_method(mrb, kernel, "load_fused", kernel_s_load_fused, MRB_ARGS_ARG(4, 1));
 
   /* The rest of GPU::Fused is in mrblib/gpu_kernel.rb. */
   struct RClass *fused = mrb_define_class_under(mrb, gpu, "Fused", mrb->object_class);

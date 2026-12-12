@@ -1126,9 +1126,35 @@ module GPU
 
   # Fused kernels are shared by their source, like GPU.kernel's: two fused
   # objects that come to the same GLSL compile it once.
+  #
+  # A source that GPU.precompile was given SPIR-V for is not compiled: the
+  # pipeline is made from that SPIR-V, and glslangValidator is not run. With
+  # no such table, which is the usual case, this is as it was.
   def self.fused_kernel(source, arrays, words, out_code)
     @fused_cache ||= {}
-    @fused_cache[source] ||= Kernel.compile_fused(source, arrays, words, out_code)
+    @fused_cache[source] ||= begin
+      spirv = @precompiled && @precompiled[source]
+      if spirv
+        Kernel.load_fused(source, spirv, arrays, words, out_code)
+      else
+        Kernel.compile_fused(source, arrays, words, out_code)
+      end
+    end
+  end
+
+  # GPU.precompile(glsl, spirv) -- a spike (spike/aot): name the SPIR-V that a
+  # build step made for a GLSL source, both as Strings. The key is the whole
+  # source, so SPIR-V can only be used for the shader it was compiled from; a
+  # kernel whose source is not here is compiled at run time, as before.
+  def self.precompile(source, spirv)
+    @precompiled ||= {}
+    @precompiled[source] = spirv
+    nil
+  end
+
+  # The GLSL sources that have SPIR-V from a build step.
+  def self.precompiled
+    @precompiled ? @precompiled.keys : []
   end
 
   class NArray
