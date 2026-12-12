@@ -37,7 +37,9 @@ cmp mask_aot.f32 mask_mruby.f32 || fail "the Spinel mask is not mruby's"
 echo "mask: identical to mruby's, $(wc -c < mask_aot.f32 | tr -d ' ') bytes, cksum $(cksum < mask_aot.f32 | cut -d' ' -f1)"
 
 echo "== 5. The whole program, $RUNS runs each (seconds for all the runs) =="
-loop() { i=0; while [ $i -lt "$RUNS" ]; do "$@" > /dev/null; i=$((i + 1)); done; }
-echo "run-time compile:"; ( time -p loop env GLSLANG="$REAL" GPU_AOT_IGNORE=1 "$BIN" ) 2>&1 | grep real
-echo "table:"; ( time -p loop env PATH=/nonexistent GLSLANG=/nonexistent/glslangValidator "$BIN" ) 2>&1 | grep real
+# The loop is a script of its own: in dash `time` is /usr/bin/time, which cannot
+# run a shell function.
+LOOP='i=0; while [ $i -lt "$0" ]; do "$@" > /dev/null; i=$((i + 1)); done'
+echo "run-time compile:"; ( time -p sh -c "$LOOP" "$RUNS" env GLSLANG="$REAL" GPU_AOT_IGNORE=1 "$BIN" ) 2>&1 | grep real
+echo "table:"; ( time -p sh -c "$LOOP" "$RUNS" env PATH=/nonexistent GLSLANG=/nonexistent/glslangValidator "$BIN" ) 2>&1 | grep real
 echo "ALL CHECKS PASSED"

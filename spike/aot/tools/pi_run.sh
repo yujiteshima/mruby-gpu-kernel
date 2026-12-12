@@ -15,6 +15,8 @@
 # Spinel program, runs the checks of both routes, and writes logs/. It removes
 # nothing: see the README for what to delete afterwards.
 set -eu
+# Whatever stops the script early, the log says so on its last line.
+trap 'status=$?; [ $status -eq 0 ] || echo "PI RUN FAILED (exit $status)"' EXIT
 RUNS=${1:-10}
 W=$(pwd)
 K=$W/mruby-gpu-kernel

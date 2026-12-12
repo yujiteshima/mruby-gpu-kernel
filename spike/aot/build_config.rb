@@ -37,5 +37,7 @@ MRuby::Build.new do |conf|
     end
   end
 
-  conf.gem File.expand_path(ENV['AOT_GEM']) if ENV['AOT_GEM']
+  # An empty AOT_GEM means none: File.expand_path('') is the current directory.
+  aot = ENV['AOT_GEM'].to_s
+  conf.gem File.expand_path(aot) unless aot.empty?
 end
