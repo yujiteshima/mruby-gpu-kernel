@@ -4,6 +4,7 @@
 
 $pass = 0
 $fail = 0
+$skip = 0
 
 def ok(label)
   $pass += 1
@@ -40,6 +41,28 @@ end
 
 def assert_true(label, cond, detail = "false")
   cond ? ok(label) : ng(label, detail)
+end
+
+# For what needs more of mruby-gpu-narray than the one built in.
+def skip(label, why)
+  $skip += 1
+  puts "SKIP #{label} (#{why})"
+end
+
+def assert_raise_with(label, klass, *fragments)
+  begin
+    yield
+  rescue => e
+    return ng(label, "expected #{klass}, got #{e.class}: #{e.message}") unless e.is_a?(klass)
+    missing = fragments.reject { |f| e.message.include?(f) }
+    return missing.empty? ? ok(label) : ng(label, "#{missing.inspect} not in: #{e.message}")
+  end
+  ng(label, "expected #{klass}, but nothing was raised")
+end
+
+# How many dispatches the block records, and their labels.
+def dispatches
+  GPU.profile { yield }.dispatches.map { |d| d[:label] }
 end
 
 def assert_raise(label, klass)
@@ -224,7 +247,200 @@ assert_raise("loop variable escaping its block -> ArgumentError", ArgumentError)
   GPU::SFloat[1, 2].map { |x| leaked = nil; iterate(0, 2) { |acc, i| leaked = i; acc }; leaked }
 end
 
+# ---- GPU.fuse: whole arrays, one dispatch ----
+hyp = GPU.fuse { |x, y| sqrt(x * x + y * y) }
+assert_true("GPU.fuse returns a GPU::Fused", hyp.is_a?(GPU::Fused), hyp.class.inspect)
+assert_true("its arity is the block's", hyp.arity == 2, hyp.arity.inspect)
+assert_true("it keeps the traced expression",
+            hyp.expr.inspect == "(sqrt (+ (* x x) (* y y)))", hyp.expr.inspect)
+a3 = GPU::SFloat[3, 6, 5]
+b3 = GPU::SFloat[4, 8, 12]
+assert_ary("fuse { |x, y| } over two arrays", [5.0, 10.0, 13.0], hyp.call(a3, b3).to_a)
+assert_true("the result is a GPU::SFloat of the arrays' shape",
+            hyp.call(a3, b3).class == GPU::SFloat && hyp.call(a3, b3).shape == [3])
+assert_ary("fuse agrees with the operator chain",
+           (GPU::SFloat.new(1000).seq * 2 + 1).to_a,
+           GPU.fuse { |x| x * 2 + 1 }.call(GPU::SFloat.new(1000).seq).to_a)
+assert_ary("three arrays", [7.0, 16.0, 27.0],
+           GPU.fuse { |x, y, z| x * y + z }.call(GPU::SFloat[1, 2, 3], GPU::SFloat[4, 5, 6],
+                                                 GPU::SFloat[3, 6, 9]).to_a)
+assert_ary("four arrays: the fourth is w", [10.0, 20.0],
+           GPU.fuse { |x, y, z, w| x + y + z + w }.call(GPU::SFloat[1, 2], GPU::SFloat[2, 4],
+                                                        GPU::SFloat[3, 6], GPU::SFloat[4, 8]).to_a)
+assert_ary("arity: for a block that takes any number", [6.0, 12.0],
+           GPU.fuse(arity: 3) { |*v| v[0] + v[1] + v[2] }.call(GPU::SFloat[1, 2], GPU::SFloat[2, 4],
+                                                               GPU::SFloat[3, 6]).to_a)
+assert_ary("where, & and iterate work as in map", [0.0, 8.0, 16.0, 0.0],
+           GPU.fuse { |x| where((x > 0) & (x < 3), iterate(x, 3) { |acc, i| acc * 2 }, 0) }
+             .call(GPU::SFloat[0, 1, 2, 3]).to_a)
+
+# scalars: as arguments, and captured
+axpy = GPU.fuse { |a, x, y| a * x + y }
+assert_ary("a scalar argument", [10.0, 20.0, 22.0], axpy.call(2, a3, b3).to_a)
+assert_ary("a Float scalar argument", [5.5, 11.0, 14.5], axpy.call(0.5, a3, b3).to_a)
+assert_ary("two scalar arguments", [7.0, 13.0, 11.0], axpy.call(2, a3, 1).to_a)
+assert_true("a scalar's value is a push constant: one shader for every value",
+            axpy.glsl(2, a3, b3) == axpy.glsl(-7.5, a3, b3) &&
+            axpy.glsl(2, a3, b3).include?("float x = pc.s0;"), axpy.glsl(2, a3, b3))
+assert_true("a scalar and an array in the same place are two kernels of one fused object",
+            axpy.signature(2, a3, b3) == "0:see" && axpy.signature(a3, a3, b3) == "0:eee" &&
+            axpy.signatures.sort == ["0:see", "0:ses"], axpy.signatures.inspect)
+cutoff = 4.5
+above = GPU.fuse { |x| where(x > cutoff, 1, 0) }
+cutoff = 100
+assert_ary("a captured local is read when GPU.fuse traces, not at the call",
+           [0.0, 1.0, 1.0], above.call(a3).to_a)
+
+# broadcasting in one dimension: [1] stretches
+assert_ary("[3] with [1]", [5.0, 7.2111, 6.4031], hyp.call(a3, GPU::SFloat[4]).to_a)
+assert_ary("[1] with [3]", [5.0, 8.5440, 12.3693], hyp.call(GPU::SFloat[3], b3).to_a)
+assert_true("an array of the result's size is read by its index, a stretched one by strides",
+            hyp.signature(a3, b3) == "0:ee" && hyp.signature(a3, GPU::SFloat[4]) == "1:eb" &&
+            hyp.glsl(a3, GPU::SFloat[4]).include?("float x = in0[idx];") &&
+            hyp.glsl(a3, GPU::SFloat[4]).include?("float y = in1[c0 * pc.st1_0];"),
+            hyp.glsl(a3, GPU::SFloat[4]))
+assert_true("the shader does not depend on the shapes",
+            hyp.glsl(a3, b3) == hyp.glsl(GPU::SFloat.new(1000).seq, GPU::SFloat.new(1000).seq))
+assert_true("an empty array gives an empty array",
+            hyp.call(GPU::SFloat.new(0), GPU::SFloat.new(0)).to_a == [] &&
+            hyp.call(GPU::SFloat.new(0), GPU::SFloat[1]).to_a == [])
+
+# one dispatch, however long the expression
+assert_true("the operator chain is one dispatch per operator",
+            dispatches { (a3 * a3 + b3 * b3).to_a }.size == 3,
+            dispatches { (a3 * a3 + b3 * b3).to_a }.inspect)
+assert_true("the fused expression is one dispatch",
+            dispatches { hyp.call(a3, b3).to_a } == ["fuse"],
+            dispatches { hyp.call(a3, b3).to_a }.inspect)
+assert_true("...with scalars and a stretched array too",
+            dispatches { axpy.call(2, a3, GPU::SFloat[1]).to_a } == ["fuse"])
+assert_true("a fused call joins the deferred batch",
+            begin
+              GPU.sync
+              r = hyp.call(a3, b3)
+              queued = GPU.pending
+              r.to_a
+              queued == 1 && GPU.pending == 0
+            end)
+assert_true("two fused objects with the same GLSL share one compiled kernel",
+            begin
+              f1 = GPU.fuse { |x| x * 3 }
+              f2 = GPU.fuse { |x| x * 3 }
+              f1.call(a3); f2.call(a3)
+              f1.instance_variable_get(:@kernels)["0:e"].equal?(f2.instance_variable_get(:@kernels)["0:e"])
+            end)
+
+# errors
+assert_raise_with("shapes that do not broadcast -> GPU::ShapeError with the shapes",
+                  GPU::ShapeError, "[3]", "[2]") { hyp.call(a3, GPU::SFloat[1, 2]) }
+assert_raise("GPU::ShapeError is an ArgumentError", ArgumentError) { hyp.call(a3, GPU::SFloat[1, 2]) }
+assert_raise_with("a Ruby Array argument -> TypeError", TypeError, "Array", "argument 2") do
+  hyp.call(a3, [1, 2, 3])
+end
+assert_raise("a String argument -> TypeError", TypeError) { hyp.call("x", a3) }
+assert_raise("nil -> TypeError", TypeError) { hyp.call(a3, nil) }
+assert_raise("a GPU::SComplex -> TypeError (SFloat only for now)", TypeError) do
+  hyp.call(a3, GPU::SFloat[1, 2, 3, 4].rfft)
+end
+assert_raise("numbers only -> ArgumentError: the result would have no shape", ArgumentError) do
+  hyp.call(1, 2)
+end
+assert_raise("too few arguments -> ArgumentError", ArgumentError) { hyp.call(a3) }
+assert_raise("too many arguments -> ArgumentError", ArgumentError) { hyp.call(a3, b3, a3) }
+assert_raise("GPU.fuse without a block -> ArgumentError", ArgumentError) { GPU.fuse }
+assert_raise("a block without parameters -> ArgumentError", ArgumentError) { GPU.fuse { 1 } }
+assert_raise("a block of any arity without arity: -> ArgumentError", ArgumentError) do
+  GPU.fuse { |*v| v[0] }
+end
+assert_raise_with("more than 16 arguments -> ArgumentError", ArgumentError, "16") do
+  GPU.fuse(arity: 17) { |*v| v[0] }.call(a3, *([1] * 16))
+end
+assert_ary("16 arguments: one array and 15 numbers", [18.0, 21.0, 20.0],
+           GPU.fuse(arity: 16) { |*v| v.inject { |s, x| s + x } }.call(a3, *([1] * 15)).to_a)
+assert_raise("2 * x inside a fused block -> TypeError", TypeError) { GPU.fuse { |x| 2 * x } }
+assert_raise("a fused kernel is not a GPU::Kernel to call -> TypeError", TypeError) do
+  GPU.fuse { |x| x * 5 }.specialize("0:e").call(a3)
+end
+
+# ---- GPU.fuse in two dimensions (mruby-gpu-narray#13) ----
+# to_a is flattened here, so that the tests do not depend on whether a
+# two-dimensional array reads back nested.
+TWO_D = GPU::SFloat.new(1).respond_to?(:reshape)
+if TWO_D
+  flat = lambda { |na| na.to_a.flatten }
+  rows = 5
+  cols = 7
+  col = GPU::SFloat.new(rows).seq.reshape(rows, 1)        # [N, 1]
+  row = GPU::SFloat.new(cols).seq.reshape(1, cols)        # [1, M]
+  grid = GPU::SFloat.new(rows * cols).seq.reshape(rows, cols)
+  plus = GPU.fuse { |x, y| x * 100 + y }
+
+  r = plus.call(col, row)
+  assert_true("[N, 1] with [1, M] -> [N, M]", r.shape == [rows, cols], r.shape.inspect)
+  assert_ary("...with every pair", (0...rows * cols).map { |i| (i / cols) * 100.0 + i % cols }, flat.call(r))
+  r = plus.call(row, col)
+  assert_true("[1, M] with [N, 1] -> [N, M]", r.shape == [rows, cols], r.shape.inspect)
+  assert_ary("...with every pair", (0...rows * cols).map { |i| (i % cols) * 100.0 + i / cols }, flat.call(r))
+  r = plus.call(grid, GPU::SFloat.new(cols).seq)
+  assert_true("[N, M] with [M] -> [N, M]", r.shape == [rows, cols], r.shape.inspect)
+  assert_ary("...the row repeats", (0...rows * cols).map { |i| i * 100.0 + i % cols }, flat.call(r))
+  r = plus.call(GPU::SFloat.new(cols).seq, grid)
+  assert_ary("[M] with [N, M]", (0...rows * cols).map { |i| (i % cols) * 100.0 + i }, flat.call(r))
+  r = plus.call(grid, col)
+  assert_ary("[N, M] with [N, 1]", (0...rows * cols).map { |i| i * 100.0 + i / cols }, flat.call(r))
+  r = plus.call(grid, 0.5)
+  assert_true("[N, M] with a scalar keeps the shape", r.shape == [rows, cols], r.shape.inspect)
+  assert_ary("...and the values", (0...rows * cols).map { |i| i * 100.0 + 0.5 }, flat.call(r))
+  r = plus.call(grid, grid)
+  assert_true("[N, M] with [N, M]", r.shape == [rows, cols] && plus.signature(grid, grid) == "0:ee")
+  r = plus.call(GPU::SFloat.new(cols).seq, GPU::SFloat.new(cols).seq.reshape(1, cols))
+  assert_true("[M] with [1, M] -> [1, M], and nothing is stretched",
+              r.shape == [1, cols] && plus.signature(row, GPU::SFloat.new(cols).seq) == "0:ee",
+              r.shape.inspect)
+  r = GPU.fuse { |x, y, z| x + y * 10 + z * 100 }.call(grid, col, row)
+  assert_ary("three shapes in one call",
+             (0...rows * cols).map { |i| i + (i / cols) * 10.0 + (i % cols) * 100.0 }, flat.call(r))
+  cube = GPU::SFloat.new(2 * 3 * 4).seq.reshape(2, 3, 4)
+  r = plus.call(cube, GPU::SFloat.new(3).seq.reshape(3, 1))
+  assert_true("[2, 3, 4] with [3, 1] -> [2, 3, 4]", r.shape == [2, 3, 4], r.shape.inspect)
+  assert_ary("...the middle axis", (0...24).map { |i| i * 100.0 + (i / 4) % 3 }, flat.call(r))
+  assert_true("one shader for [N, 1] with [1, M], whatever N and M are",
+              plus.signature(col, row) == "2:bb" &&
+              plus.glsl(col, row) == plus.glsl(GPU::SFloat.new(300).seq.reshape(300, 1),
+                                               GPU::SFloat.new(2).seq.reshape(1, 2)))
+  assert_true("broadcasting is still one dispatch",
+              dispatches { plus.call(col, row).to_a } == ["fuse"])
+  assert_raise_with("[N, M] with [N] -> GPU::ShapeError with the shapes",
+                    GPU::ShapeError, "[5, 7]", "[5]") { plus.call(grid, GPU::SFloat.new(rows).seq) }
+  assert_raise_with("[N, 1] with [M, K] -> GPU::ShapeError", GPU::ShapeError, "[5, 1]", "[7, 5]") do
+    plus.call(col, GPU::SFloat.new(rows * cols).seq.reshape(cols, rows))
+  end
+  assert_true("map keeps the shape of a two-dimensional array",
+              grid.map { |x| x * 2 }.shape == [rows, cols] &&
+              grid.map2(grid) { |x, y| x + y }.shape == [rows, cols])
+
+  # Example 1's low-pass mask: np.where(fx * fx + fy * fy < 0.01, 1.0, 0.0),
+  # with fx = fftfreq(256) as [1, 256] and fy = fftfreq(256) as [256, 1].
+  n = 256
+  fftfreq = GPU.fuse { |k, n| where(k < n / 2, k, k - n) / n }.call(GPU::SFloat.new(n).seq, n)
+  fx = fftfreq.reshape(1, n)
+  fy = fftfreq.reshape(n, 1)
+  lowpass = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+  mask = nil
+  labels = dispatches { mask = lowpass.call(fx, fy); mask.to_a }
+  assert_true("the mask of Example 1 is built in one dispatch", labels == ["fuse"], labels.inspect)
+  assert_true("the mask is [256, 256]", mask.shape == [n, n], mask.shape.inspect)
+  freq = (0...n).map { |k| (k < n / 2 ? k : k - n) / n.to_f }
+  host = []
+  freq.each { |v| freq.each { |u| host << (u * u + v * v < 0.01 ? 1.0 : 0.0) } }
+  assert_ary("the mask agrees with the host, element by element", host, flat.call(mask), 0.0)
+  assert_near("the mask passes 2053 of 65536 frequencies", host.inject(0.0) { |s, v| s + v }, mask.sum)
+else
+  skip("GPU.fuse in two dimensions, and the mask of Example 1",
+       "this mruby-gpu-narray has no reshape: mruby-gpu-narray#13")
+end
+
 # ---- summary ----
 puts
-puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"
+puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed" + ($skip > 0 ? ", #{$skip} skipped" : "")
 puts($fail > 0 ? "SOME TESTS FAILED" : "ALL TESTS PASSED")
