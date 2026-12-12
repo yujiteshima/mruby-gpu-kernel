@@ -27,6 +27,15 @@
 # ...), locals and constants that the program writes once as a number, and
 # top-level methods made of the same. Anything else is left to the run-time
 # compile, and the report says why.
+#
+# What the tool gets wrong costs a kernel that is never used, or a kernel that
+# is compiled when the program runs after all; it cannot make a program
+# compute something else, because the table is keyed by the GLSL itself. But a
+# kernel that the report calls compiled and the program then does not find is
+# a failure on a device without glslang, so the tool follows only what the
+# source says for certain: which variable a name means is Prism's `depth`, a
+# parameter is never taken for a local of the same name, and a constant is
+# only followed where it is read outside every class and module.
 
 require "open3"
 require "tmpdir"
@@ -73,9 +82,38 @@ module GPUKernelAOT
   # What the tracer printed for one request.
   Kernel = Struct.new(:site, :label, :glsl, :spirv)
 
+  # A scope of local variables: the program, a method, a class body, a block.
+  #   writes   name -> the values written to it there; nil for a write whose
+  #            value this tool does not follow, and for a parameter
+  Scope = Struct.new(:writes)
+
+  # NumPy's rule for the shape of several arrays together, or nil when they do
+  # not broadcast. Only for making up shapes for arrays whose shape the source
+  # does not tell; the signature itself is always the gem's C.
+  def self.broadcast(shapes)
+    rank = shapes.map(&:size).max
+    result = [1] * rank
+    shapes.each do |shape|
+      shape.each_with_index do |extent, j|
+        d = rank - shape.size + j
+        next if extent == result[d] || extent == 1
+        return nil unless result[d] == 1
+        result[d] = extent
+      end
+    end
+    result
+  end
+
   # ---- 1. find, 2. describe ----
 
   class Finder
+    HARD_SCOPES = %i[def_node class_node module_node singleton_class_node].freeze
+    SOFT_SCOPES = %i[block_node lambda_node].freeze
+    LOCAL_WRITES = %i[local_variable_operator_write_node local_variable_or_write_node
+                      local_variable_and_write_node local_variable_target_node].freeze
+    CONSTANT_WRITES = %i[constant_write_node constant_operator_write_node constant_or_write_node
+                         constant_and_write_node constant_target_node].freeze
+
     def initialize(path, vocabulary, dtypes:, max_rank:, max_requests:)
       @path = path
       @vocabulary = vocabulary
@@ -87,17 +125,16 @@ module GPUKernelAOT
         raise Error, "#{path}: #{result.errors.map(&:message).join('; ')}"
       end
       @root = result.value
-      @writes = Hash.new { |h, k| h[k] = [] }   # local name -> the values written to it
-      @constants = {}                           # constant name -> its value node, at the top level
-      @methods = {}                             # method name -> its def node, at the top level
-      walk(@root) do |n, _|
-        case n.type
-        when :local_variable_write_node then @writes[n.name] << n.value
-        when :local_variable_operator_write_node, :local_variable_or_write_node,
-             :local_variable_and_write_node, :local_variable_target_node
-          @writes[n.name] << nil      # written in a way this tool does not follow
-        end
-      end
+      # Which variable a read or a write is about is Prism's to say (`depth`:
+      # how many blocks out it was declared). A local of the top level and a
+      # parameter of the same name are two variables.
+      @declared = {}.compare_by_identity     # read or write node -> the Scope of its variable
+      @top_cref = {}.compare_by_identity     # constant read node -> it is outside every class and module
+      @constant_writes = Hash.new(0)         # constant name -> how often the file writes it, anywhere
+      @method_defs = Hash.new(0)             # method name -> how often the file defines it, anywhere
+      @constants = {}                        # constant name -> its value node, at the top level
+      @methods = {}                          # method name -> its def node, at the top level
+      index(@root, [], true)
       @root.statements.body.each do |n|
         @constants[n.name] = n.value if n.type == :constant_write_node
         @methods[n.name] = n if n.type == :def_node && n.receiver.nil?
@@ -121,10 +158,60 @@ module GPUKernelAOT
       node.compact_child_nodes.each { |child| walk(child, node, &visit) }
     end
 
+    # Record the scope of every local, and what is written to it.
+    def index(node, scopes, top_cref)
+      type = node.type
+      if type == :program_node
+        scopes = [Scope.new(Hash.new { |h, k| h[k] = [] })]
+      elsif HARD_SCOPES.include?(type)
+        scopes = [Scope.new(Hash.new { |h, k| h[k] = [] })]
+        top_cref = false unless type == :def_node
+        @method_defs[node.name] += 1 if type == :def_node
+        bind_all(node.parameters, scopes[-1]) if type == :def_node && node.parameters
+      elsif SOFT_SCOPES.include?(type)
+        scopes += [Scope.new(Hash.new { |h, k| h[k] = [] })]
+        bind_all(node.parameters, scopes[-1]) if node.parameters
+      elsif type == :local_variable_write_node || LOCAL_WRITES.include?(type)
+        scope = scopes[-1 - node.depth]
+        if scope
+          scope.writes[node.name] << (type == :local_variable_write_node ? node.value : nil)
+          @declared[node] = scope
+        end
+      elsif type == :local_variable_read_node
+        scope = scopes[-1 - node.depth]
+        @declared[node] = scope if scope
+      elsif type == :constant_read_node
+        @top_cref[node] = top_cref
+      elsif CONSTANT_WRITES.include?(type)
+        @constant_writes[node.name] += 1
+      end
+      node.compact_child_nodes.each { |child| index(child, scopes, top_cref) }
+    end
+
+    # Every parameter and block-local under `node` is a write of an unknown
+    # value in `scope`.
+    def bind_all(node, scope)
+      walk(node) do |n, _|
+        next unless n.type.to_s.end_with?("parameter_node") || n.type == :block_local_variable_node
+        scope.writes[n.name] << nil if n.respond_to?(:name) && n.name
+      end
+    end
+
+    # The values the program writes to the variable a read is about.
+    def writes_of(read)
+      scope = @declared[read]
+      scope ? scope.writes[read.name] : []
+    end
+
+    # ConstantPathNode#name is not in the Prism of Ruby 3.3 (0.19).
+    def path_name(node)
+      node.respond_to?(:name) ? node.name : node.child.name
+    end
+
     def gpu?(node)
       return false unless node
       (node.type == :constant_read_node && node.name == :GPU) ||
-        (node.type == :constant_path_node && node.parent.nil? && node.name == :GPU)
+        (node.type == :constant_path_node && node.parent.nil? && path_name(node) == :GPU)
     end
 
     def block?(call)
@@ -173,22 +260,24 @@ module GPUKernelAOT
         nil
       when :local_variable_read_node
         return if bound[node.name]
-        values = @writes[node.name]
+        values = writes_of(node)
         if values.size == 1 && number?(values[0])
           prelude << "#{node.name} = #{values[0].slice}"
         else
-          problems << "it reads the local #{node.name}, which the program does not write " \
-                      "exactly once, as a number"
+          problems << "it reads the local #{node.name}, which is not a variable that the " \
+                      "program writes exactly once, as a number"
         end
       when :local_variable_write_node
         check(node.value, bound, prelude, problems, depth)
         bound[node.name] = true
       when :constant_read_node
-        if number?(@constants[node.name])
+        # A constant is looked up from where it is read, so only a read
+        # outside every class and module is known to mean the top level's.
+        if @top_cref[node] && @constant_writes[node.name] == 1 && number?(@constants[node.name])
           prelude << "#{node.name} = #{@constants[node.name].slice}"
         else
-          problems << "it reads the constant #{node.name}, which is not written at the top " \
-                      "level as a number"
+          problems << "it reads the constant #{node.name}, which is not written exactly once, " \
+                      "at the top level and as a number, or is read inside a class or module"
         end
       when :constant_path_node
         problems << "it reads the constant #{node.slice}" unless CONSTANTS.include?(node.slice)
@@ -221,12 +310,15 @@ module GPUKernelAOT
             problems << "it gives #{node.name} a block"
           end
         end
-      elsif @methods[node.name]
+      elsif @methods[node.name] && @method_defs[node.name] == 1
+        # The block runs on a GPU::KernelContext, so a call without a receiver
+        # that is none of the kernel's functions is a method of Object: one
+        # that is defined at the top level.
         problems << "it gives #{node.name} a block" if node.block
         check_method(@methods[node.name], prelude, problems, depth)
       else
         problems << "it calls #{node.name}, which is neither one of the kernel's functions " \
-                    "nor a method defined at the top level"
+                    "nor a method defined once, at the top level of this file"
       end
       arguments(node).each { |a| check(a, bound, prelude, problems, depth) }
     end
@@ -284,22 +376,30 @@ module GPUKernelAOT
       node && (node.type == :integer_node || node.type == :float_node)
     end
 
-    # [problems or nil, prelude] of a block.
+    # [problems or nil, prelude, whether the only problems are locals and
+    # constants that are not followed] of a block.
     def inspect_block(block)
       prelude = []
       problems = []
       check(block, {}, prelude, problems)
-      [problems.empty? ? nil : problems.uniq.join("; "), prelude.uniq.join("\n")]
+      [problems.empty? ? nil : problems.uniq.join("; "), prelude.uniq.join("\n"),
+       !problems.empty? && problems.all? { |p| p.start_with?("it reads the ") }]
     end
 
-    # The value of a keyword of a call, as its node; :absent when it is not there.
-    def keyword(call, name)
-      hash = arguments(call).find { |a| a.type == :keyword_hash_node }
-      return :absent unless hash
-      pair = hash.elements.find do |e|
-        e.type == :assoc_node && e.key.type == :symbol_node && e.key.unescaped == name
+    # The keywords of a call, name -> value node; nil when the call has
+    # anything else among its arguments (a positional argument, `**opts`, a
+    # key that is not a plain symbol): what it is called with is then not
+    # written in the source.
+    def keywords(call)
+      found = {}
+      arguments(call).each do |a|
+        return nil unless a.type == :keyword_hash_node
+        a.elements.each do |e|
+          return nil unless e.type == :assoc_node && e.key.type == :symbol_node && e.key.unescaped
+          found[e.key.unescaped] = e.value
+        end
       end
-      pair ? pair.value : :absent
+      found
     end
 
     # The parameters a block names, or nil when it does not say (|*v|).
@@ -318,14 +418,14 @@ module GPUKernelAOT
     # The value of an expression, through locals that are written once.
     def resolve(node, depth = 0)
       return node unless node.type == :local_variable_read_node && depth < 8
-      values = @writes[node.name]
+      values = writes_of(node)
       values.size == 1 && values[0] ? resolve(values[0], depth + 1) : node
     end
 
     # GPU::SFloat -> "f"; nil for anything else.
     def dtype_class(node)
       return nil unless node && node.type == :constant_path_node && node.parent && gpu?(node.parent)
-      DTYPE_LETTER[node.name]
+      DTYPE_LETTER[path_name(node)]
     end
 
     # The dtype letter of an array, from where it is made, or nil.
@@ -374,8 +474,12 @@ module GPUKernelAOT
     def fuse_site(call, parent)
       site = new_site(:fuse, call)
       site.code = call.slice
-      stated = keyword(call, "arity")
-      if stated == :absent
+      given = keywords(call)
+      stated = given && given["arity"]
+      if given.nil? || (given.keys - ["arity"]).any?
+        site.refused = "what it is called with is not written in the source " \
+                       "(only arity: with an Integer is followed)"
+      elsif stated.nil?
         site.arity = block_arity(call.block)
         site.refused = "the number of arguments is not written (a |*v| block needs arity: " \
                        "with an Integer)" unless site.arity
@@ -390,19 +494,23 @@ module GPUKernelAOT
 
       calls = uses_of(call, parent)
       if calls.empty?
-        unknown = [nil] * site.arity
         use = Use.new(site.line, "(no call found)", ["no call of this object was found"], nil, false)
-        fill_fuse_use(use, unknown)
+        fill_fuse_use(use, [nil] * site.arity)
         site.uses << use
       end
       calls.each do |c|
         notes = []
-        args = arguments(c).map { |a| fuse_argument(a, notes) }
         use = Use.new(c.location.start_line, c.slice, notes, nil, false)
-        if args.size == site.arity
-          fill_fuse_use(use, args)
+        if c.block || arguments(c).any? { |a| %i[splat_node keyword_hash_node].include?(a.type) }
+          notes << "its arguments are not written one by one"
+          fill_fuse_use(use, [nil] * site.arity)
         else
-          use.skipped = "it has #{args.size} argument(s), and the block takes #{site.arity}"
+          args = arguments(c).map { |a| fuse_argument(a, notes) }
+          if args.size == site.arity
+            fill_fuse_use(use, args)
+          else
+            use.skipped = "it has #{args.size} argument(s), and the block takes #{site.arity}"
+          end
         end
         site.uses << use
       end
@@ -411,17 +519,19 @@ module GPUKernelAOT
 
     # The calls of the object a `GPU.fuse { }` or `GPU.kernel { }` makes: the
     # one that is chained to it, or those of the local it is assigned to, when
-    # that local is written once.
+    # that variable is written once.
     def uses_of(call, parent)
       if parent && parent.type == :call_node && parent.name == :call && parent.receiver.equal?(call)
         return [parent]
       end
-      return [] unless parent && parent.type == :local_variable_write_node &&
-                       @writes[parent.name].size == 1
+      return [] unless parent && parent.type == :local_variable_write_node
+      scope = @declared[parent]
+      return [] unless scope && scope.writes[parent.name].size == 1
       found = []
       walk(@root) do |n, _|
         found << n if n.type == :call_node && n.name == :call && n.receiver &&
-                      n.receiver.type == :local_variable_read_node && n.receiver.name == parent.name
+                      n.receiver.type == :local_variable_read_node &&
+                      n.receiver.name == parent.name && @declared[n.receiver].equal?(scope)
       end
       found
     end
@@ -429,7 +539,7 @@ module GPUKernelAOT
     # An argument of a GPU.fuse call, as far as the source tells:
     #   "0.5" or "3"            a number, as it is written
     #   ["f", [1, 256]]         an array whose dtype and shape are known
-    #   ["f", nil], [nil, nil]  an array whose shape, or dtype too, is not
+    #   ["f", nil], [nil, [3]]  an array whose shape, or dtype, is not
     #   nil                     nothing is known
     def fuse_argument(node, notes)
       value = resolve(node)
@@ -449,31 +559,53 @@ module GPUKernelAOT
       [dtype, shape]
     end
 
+    def describe(letter, shape)
+      "[#{letter.inspect}, #{shape.inspect}]"
+    end
+
     # The descriptions GPU::Fused#signature_for is asked: one when every
-    # argument is known, else every kind of call the arguments could make, up
-    # to @max_rank dimensions. An array whose shape is not known is given one
-    # that makes it stretched, or not: the signature depends on nothing else.
+    # argument is known, else every kind of call the arguments could make.
+    #
+    # An array whose shape is not known is given shapes that make it
+    # stretched, or not, or make the others stretched: the signature depends
+    # on nothing else. Shapes the source does give are kept, and the made-up
+    # ones are made to go with them, with as many dimensions or one more.
+    # When no shape is known, up to @max_rank dimensions are tried.
     def fill_fuse_use(use, args)
       if args.all? { |a| a.is_a?(String) || (a.is_a?(Array) && a[0] && a[1]) }
-        use.requests = [args.map { |a| a.is_a?(String) ? a : "[#{a[0].inspect}, #{a[1].inspect}]" }]
+        use.requests = [args.map { |a| a.is_a?(String) ? a : describe(a[0], a[1]) }]
         use.exact = true
         return
       end
+      known = args.select { |a| a.is_a?(Array) && a[1] }.map { |a| a[1] }
+      base = known.empty? ? nil : GPUKernelAOT.broadcast(known)
+      if !known.empty? && base.nil?
+        use.skipped = "the shapes that are written do not broadcast"
+        return
+      end
+      shape_sets = if base
+                     ones = [1] * base.size
+                     more = base.size < 4 ? [[2] + base, [2] + ones] : []
+                     [->(_i) { ([base, ones] + more).uniq }]
+                   else
+                     (1..@max_rank).map do |rank|
+                       lambda do |i|
+                         stretched = [1] * rank
+                         stretched[i % rank] = 2 if rank > 1
+                         [[2] * rank, stretched]
+                       end
+                     end
+                   end
       requests = []
-      (1..@max_rank).each do |rank|
+      shape_sets.each do |shapes_for|
         options = args.each_with_index.map do |a, i|
           next [a] if a.is_a?(String)
           letters = a && a[0] ? [a[0]] : @dtypes
-          full = [2] * rank
-          stretched = [1] * rank
-          stretched[i % rank] = 2 if rank > 1
-          arrays = letters.flat_map do |l|
-            ["[#{l.inspect}, #{full.inspect}]", "[#{l.inspect}, #{stretched.inspect}]"]
-          end
+          shapes = a && a[1] ? [a[1]] : shapes_for.call(i)
+          arrays = letters.product(shapes).map { |l, s| describe(l, s) }
           a.nil? ? arrays + ["0.5", "1"] : arrays
         end
-        combos = options[0].product(*options[1..])
-        requests.concat(combos)
+        requests.concat(options[0].product(*options[1..]))
         break if requests.size > @max_requests
       end
       if requests.size > @max_requests
@@ -504,26 +636,32 @@ module GPUKernelAOT
     def kernel_site(call, parent)
       site = new_site(:kernel, call)
       site.code = call.block.slice
-      arity = keyword(call, "arity")
-      reduce = keyword(call, "reduce")
-      dtypes = keyword(call, "dtypes")
-      if arity == :absent
+      given = keywords(call)
+      if given.nil? || (given.keys - %w[arity reduce dtypes]).any?
+        site.refused = "what it is called with is not written in the source " \
+                       "(arity:, reduce: and dtypes: are followed, when they are written out)"
+        return site
+      end
+      arity = given["arity"]
+      reduce = given["reduce"]
+      dtypes = given["dtypes"]
+      if arity.nil? || arity.type == :nil_node
         site.arity = "nil"
       elsif arity.type == :integer_node
         site.arity = arity.slice
       else
         site.refused = "arity: is not an Integer written in the source"
       end
-      if reduce == :absent || reduce.type == :nil_node
+      if reduce.nil? || reduce.type == :nil_node
         site.reduce = "nil"
       elsif reduce.type == :symbol_node
         site.reduce = reduce.slice
       else
         site.refused ||= "reduce: is not a Symbol written in the source"
       end
-      inputs = arity == :absent ? ((block_arity(call.block) || 0) > 1 ? 2 : 1) : site.arity.to_i
+      inputs = site.arity == "nil" ? ((block_arity(call.block) || 0) > 1 ? 2 : 1) : site.arity.to_i
       base = [LETTERS.index("f")] * inputs
-      unless dtypes == :absent
+      unless dtypes.nil? || dtypes.type == :nil_node
         list = dtypes.type == :array_node ? dtypes.elements : [dtypes]
         letters = list.map { |d| dtype_class(d) }
         if letters.all? && letters.size == inputs
@@ -542,7 +680,10 @@ module GPUKernelAOT
         notes = []
         args = arguments(c)
         use = Use.new(c.location.start_line, c.slice, notes, nil, false)
-        if args.size == inputs
+        if c.block || args.any? { |a| %i[splat_node keyword_hash_node].include?(a.type) }
+          notes << "its arguments are not written one by one"
+          use.requests = code_lists([nil] * inputs)
+        elsif args.size == inputs
           letters = describe_arrays(args, notes)
           use.requests = code_lists(letters)
           use.exact = letters.all?
@@ -556,17 +697,21 @@ module GPUKernelAOT
 
     def method_site(call, name, arrays)
       return nil if literal?(call.receiver)
+      return nil if arrays.any? { |a| %i[splat_node keyword_hash_node].include?(a.type) }
       site = new_site(name, call)
       site.code = call.block.slice
       site.arity = arrays.size.to_s
       site.reduce = name == :sum ? ":sum" : "nil"
-      problems, site.prelude = inspect_block(call.block)
+      problems, site.prelude, only_reads = inspect_block(call.block)
       notes = []
       letters = describe_arrays(arrays, notes)
       # `map` with a block is every Array's too. A block that is not a
       # kernel's, on something that is not known to be a GPU array, is
-      # ordinary Ruby and none of this tool's business.
-      return nil if problems && letters.none?
+      # ordinary Ruby and none of this tool's business. A block that is
+      # arithmetic, and only reads something this tool does not follow, may
+      # well be a kernel: it is reported, so that it is not a surprise on the
+      # device.
+      return nil if problems && letters.none? && !only_reads
       site.refused = problems
       site.uses << Use.new(site.line, call.slice.lines.first.strip, notes, code_lists(letters), letters.all?)
       site
@@ -574,7 +719,7 @@ module GPUKernelAOT
 
     def dot_site(call)
       arrays = [call.receiver, arguments(call)[0]]
-      return nil if arrays.any? { |a| literal?(a) }
+      return nil if arrays.any? { |a| literal?(a) || %i[splat_node keyword_hash_node].include?(a.type) }
       site = new_site(:dot, call)
       site.prelude = ""
       notes = []
@@ -590,15 +735,13 @@ module GPUKernelAOT
   # ---- 3. trace ----
 
   # Run a Ruby script with the tracer, an mruby that has mruby-gpu-kernel.
+  # Returns [standard output, standard error, whether it succeeded].
   def self.run_tracer(mruby, script)
     Dir.mktmpdir("gpu-kernel-aot") do |dir|
       path = File.join(dir, "trace.rb")
       File.write(path, script)
       out, err, status = Open3.capture3(mruby, path)
-      unless status.success?
-        raise Error, "the tracer (#{mruby}) failed:\n#{err}#{out}"
-      end
-      out
+      [out, err.gsub(path, "the trace"), status.success?]
     end
   rescue SystemCallError => e
     raise Error, "the tracer (#{mruby}) could not be run: #{e.message}"
@@ -606,96 +749,146 @@ module GPUKernelAOT
 
   # The names a block may call: the methods of GPU::KernelContext.
   def self.vocabulary(mruby)
-    out = run_tracer(mruby, 'print GPU::KernelContext.instance_methods(false).join(" ")' "\n")
+    out, err, ok = run_tracer(mruby, 'print GPU::KernelContext.instance_methods(false).join(" ")' "\n")
+    raise Error, "the tracer (#{mruby}) failed:\n#{err}#{out}" unless ok
     words = out.split.map(&:to_sym)
     raise Error, "the tracer (#{mruby}) has no mruby-gpu-kernel" if words.empty?
     words - [:reads_shape?]
   end
 
-  # The script that traces the sites. For each kernel it prints
-  #   KERNEL <site id> <label> <bytes of GLSL>
-  # and then the GLSL, without a newline after it. The label is the signature
-  # for GPU.fuse, and the dtype letters for the others. A request that cannot
-  # be a call (shapes that do not broadcast, an expression that has no meaning
-  # for those dtypes) prints "SKIP <site id> <message>", and a block that
-  # cannot be traced prints "REFUSED <site id> <message>".
-  def self.trace_script(sites)
-    lines = []
-    lines << "def aot_first_line(e)"
-    lines << "  \"\#{e.class}: \#{e.message.split(\"\\n\")[0]}\""
-    lines << "end"
-    sites.each do |s|
-      next if s.refused
-      requests = s.uses.flat_map { |u| u.requests || [] }.uniq
-      next if requests.empty?
-      lines << "begin"
-      s.prelude.each_line { |l| lines << "  #{l.chomp}" }
-      lines << "  seen = {}"
-      if s.kind == :fuse
-        lines << "  fused = #{s.code}"
-        lines << "  [#{requests.map { |r| "[#{r.join(', ')}]" }.join(', ')}].each do |args|"
-        lines << "    begin"
-        lines << "      sig = fused.signature_for(*args)"
-        lines << "      next if seen[sig]"
-        lines << "      seen[sig] = true"
-        lines << "      source = GPU::Fused.build(fused.expr, sig)[0]"
-        lines << "      print \"KERNEL #{s.id} \#{sig} \#{source.bytesize}\\n\""
-        lines << "      print source"
-        lines << "    rescue StandardError => e"
-        lines << "      print \"SKIP #{s.id} \#{aot_first_line(e)}\\n\""
-        lines << "    end"
-        lines << "  end"
-      else
-        if s.kind == :dot
-          lines << "  inputs = 2"
-          lines << "  reduce = :sum"
-          lines << "  tree = GPU::NArray.dot_tree"
-        else
-          lines << "  block = proc #{s.code}"
-          lines << "  inputs = GPU.kernel_inputs(#{s.arity}, block)"
-          lines << "  reduce = #{s.reduce}"
-          lines << "  GPU.check_reduce(reduce)"
-          lines << "  tree = GPU.trace_tree(inputs, &block)"
-        end
-        lines << "  #{requests.inspect}.each do |codes|"
-        lines << "    begin"
-        lines << "      next if codes.size != inputs"
-        lines << "      label = codes.map { |c| #{LETTERS.inspect}[c] }.join"
-        lines << "      source = GPU::Kernel.build(tree, inputs, reduce, codes.map { |c| GPU::TYPES[c] })[0]"
-        lines << "      print \"KERNEL #{s.id} \#{label} \#{source.bytesize}\\n\""
-        lines << "      print source"
-        lines << "    rescue StandardError => e"
-        lines << "      print \"SKIP #{s.id} \#{aot_first_line(e)}\\n\""
-        lines << "    end"
-        lines << "  end"
+  # The tool's half of a trace script. Everything of the tool's is in this
+  # module, so that the program's own code, which comes after it, meets none
+  # of the tool's variables. For each kernel it prints
+  #   KERNEL <label> <bytes of GLSL>
+  # and then the GLSL and a newline. The label is the signature for GPU.fuse,
+  # and the dtype letters for the others. A request that cannot be a call
+  # (shapes that do not broadcast, an expression that has no meaning for
+  # those dtypes) prints "SKIP <message>" when the source asked for exactly
+  # that call, and nothing when it was one of the possible calls.
+  TRACE_MODULE = "GPUKernelAOTTrace".freeze
+  TRACE_HELPER = <<~'RUBY'.freeze
+    module GPUKernelAOTTrace
+      def self.fused=(fused)
+        @fused = fused
       end
-      lines << "rescue StandardError => e"
-      lines << "  print \"REFUSED #{s.id} \#{aot_first_line(e)}\\n\""
-      lines << "end"
+
+      def self.block=(block)
+        @block = block
+      end
+
+      def self.emit(label, source)
+        print "KERNEL #{label} #{source.bytesize}\n"
+        print source
+        print "\n"
+      end
+
+      def self.skip(error, quiet)
+        print "SKIP #{error.class}: #{error.message.split("\n")[0]}\n" unless quiet
+      end
+
+      def self.fuse(requests, quiet)
+        seen = {}
+        requests.each do |args|
+          begin
+            sig = @fused.signature_for(*args)
+            unless seen[sig]
+              seen[sig] = true
+              emit(sig, GPU::Fused.build(@fused.expr, sig)[0])
+            end
+          rescue StandardError => e
+            skip(e, quiet)
+          end
+        end
+      end
+
+      def self.kernel(arity, reduce, requests, quiet)
+        inputs = GPU.kernel_inputs(arity, @block)
+        GPU.check_reduce(reduce)
+        trace(GPU.trace_tree(inputs, &@block), inputs, reduce, requests, quiet)
+      end
+
+      def self.dot(requests, quiet)
+        trace(GPU::NArray.dot_tree, 2, :sum, requests, quiet)
+      end
+
+      def self.trace(tree, inputs, reduce, requests, quiet)
+        requests.each do |codes|
+          begin
+            if codes.size == inputs
+              types = codes.map { |c| GPU::TYPES[c] }
+              emit(codes.map { |c| "fbwi"[c] }.join, GPU::Kernel.build(tree, inputs, reduce, types)[0])
+            end
+          rescue StandardError => e
+            skip(e, quiet)
+          end
+        end
+      end
+    end
+  RUBY
+
+  # The script that traces one site: the helper, what the block needs before
+  # it, as it is written in the program, and the block itself. Each site has
+  # a script and a run of its own, so that nothing of one site reaches
+  # another, and a site that cannot be traced is the only one that is lost.
+  def self.trace_script(site)
+    requests = site.uses.flat_map { |u| u.requests || [] }.uniq
+    quiet = site.uses.any? { |u| u.requests && !u.exact }
+    lines = [TRACE_HELPER]
+    lines << site.prelude unless site.prelude.empty?
+    case site.kind
+    when :fuse
+      lines << "#{TRACE_MODULE}.fused = #{site.code}"
+      lines << "#{TRACE_MODULE}.fuse([#{requests.map { |r| "[#{r.join(', ')}]" }.join(', ')}], #{quiet})"
+    when :dot
+      lines << "#{TRACE_MODULE}.dot(#{requests.inspect}, #{quiet})"
+    else
+      lines << "#{TRACE_MODULE}.block = proc #{site.code}"
+      lines << "#{TRACE_MODULE}.kernel(#{site.arity}, #{site.reduce}, #{requests.inspect}, #{quiet})"
     end
     lines.join("\n") + "\n"
   end
 
   def self.trace(sites, mruby, log)
-    out = run_tracer(mruby, trace_script(sites)).b
+    kernels = []
+    sites.each do |site|
+      next if site.refused
+      next if site.uses.all? { |u| u.requests.nil? }
+      if "#{site.prelude}\n#{site.code}".include?(TRACE_MODULE)
+        site.refused = "it uses the name #{TRACE_MODULE}, which is this tool's"
+        next
+      end
+      out, err, ok = run_tracer(mruby, trace_script(site))
+      unless ok
+        site.refused = "tracing it failed: #{err.lines.map(&:strip).reject(&:empty?).last || 'no message'}"
+        next
+      end
+      found = parse_trace(out.b, site, log)
+      if found
+        kernels.concat(found)
+      else
+        site.refused = "tracing it printed something this tool does not understand"
+      end
+    end
+    kernels
+  end
+
+  # The kernels of one site's trace, or nil when the output is not a trace.
+  def self.parse_trace(out, site, log)
     kernels = []
     until out.empty?
       line, out = out.split("\n", 2)
       out ||= "".b
-      word, id, rest = line.split(" ", 3)
-      site = sites.find { |s| s.id == id.to_i }
+      word, rest = line.split(" ", 2)
       case word
       when "KERNEL"
-        label, size = rest.split(" ")
-        glsl = out[0, size.to_i]
-        out = out[size.to_i..] || "".b
-        kernels << Kernel.new(site, label, glsl, nil)
+        label, size = rest.to_s.split(" ")
+        return nil unless size && size =~ /\A\d+\z/ && out.bytesize > size.to_i && out[size.to_i] == "\n"
+        kernels << Kernel.new(site, label, out[0, size.to_i], nil)
+        out = out[(size.to_i + 1)..] || "".b
       when "SKIP"
         log << "#{File.basename(site.file)}:#{site.line}: one kind of call left out: #{rest}"
-      when "REFUSED"
-        site.refused = "tracing it raised #{rest}"
       else
-        raise Error, "unexpected line from the tracer: #{line}"
+        return nil
       end
     end
     kernels

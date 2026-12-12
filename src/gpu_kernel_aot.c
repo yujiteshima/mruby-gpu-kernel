@@ -54,10 +54,31 @@ const char *gpu_kernel_aot_bad_setting(void) {
   return bad_setting;
 }
 
-const uint32_t *gpu_kernel_aot_peek(const char *glsl, size_t glsl_size, size_t *spirv_size) {
+int gpu_kernel_aot_spirv_valid(const uint32_t *spirv, size_t size) {
+  /* The header is five words: magic, version, generator, bound, schema. */
+  if (!spirv || size < 5 * sizeof(uint32_t) || size % sizeof(uint32_t) != 0) return 0;
+  if (spirv[0] != 0x07230203u) return 0;
+  size_t words = size / sizeof(uint32_t);
+  size_t at = 5;
+  while (at < words) {
+    /* The high half of an instruction's first word is its length in words. */
+    size_t length = spirv[at] >> 16;
+    if (length == 0 || length > words - at) return 0;
+    at += length;
+  }
+  return 1;
+}
+
+const uint32_t *gpu_kernel_aot_peek(const char *glsl, size_t glsl_size, size_t *spirv_size,
+                                    int *damaged) {
+  if (damaged) *damaged = 0;
   for (size_t i = 0; i < gpu_kernel_aot_table_size; i++) {
     const gpu_kernel_aot_entry *e = &gpu_kernel_aot_table[i];
     if (e->glsl_size == glsl_size && memcmp(e->glsl, glsl, glsl_size) == 0) {
+      if (!gpu_kernel_aot_spirv_valid(e->spirv, e->spirv_size)) {
+        if (damaged) *damaged = 1;
+        return NULL;
+      }
       if (spirv_size) *spirv_size = e->spirv_size;
       return e->spirv;
     }
@@ -65,10 +86,12 @@ const uint32_t *gpu_kernel_aot_peek(const char *glsl, size_t glsl_size, size_t *
   return NULL;
 }
 
-const uint32_t *gpu_kernel_aot_find(const char *glsl, size_t glsl_size, size_t *spirv_size) {
+const uint32_t *gpu_kernel_aot_find(const char *glsl, size_t glsl_size, size_t *spirv_size,
+                                    int *damaged) {
   const uint32_t *spirv = NULL;
+  if (damaged) *damaged = 0;
   if (gpu_kernel_aot_get_mode() != GPU_KERNEL_AOT_OFF) {
-    spirv = gpu_kernel_aot_peek(glsl, glsl_size, spirv_size);
+    spirv = gpu_kernel_aot_peek(glsl, glsl_size, spirv_size, damaged);
   }
   if (spirv) hits++; else misses++;
   return spirv;

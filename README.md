@@ -505,12 +505,12 @@ glslang on the device.** Example 1 of
 
 | The first frame of `lowpass_loop.rb` (median, wall) | Compiled when it runs | Compiled when it is built |
 |---|---|---|
-| Apple M6, MoltenVK, mruby 4.0.0, 20 runs | 52.2 ms | 11.4 ms |
+| Apple M6, MoltenVK, mruby 4.0.0, 20 runs | 50.1 ms | 10.4 ms |
 
 Later frames take the same time either way: the kernel is kept after its first use.
 
 **What the build machine needs**: Ruby 3.3 or later (it has Prism; for an older Ruby,
-`gem install prism`), and `glslangValidator`. The device needs neither.
+`gem install prism`, 0.19 or later), and `glslangValidator`. The device needs neither.
 
 ### What the build prints
 
@@ -535,7 +535,10 @@ call, the others on the dtypes of the arrays. The build reads those in the sourc
 | `GPU::SFloat.new(480, 640)`, `.zeros`, `.ones`, `.cast(...)`, `GPU::UInt8[...]`, `GPU.fftfreq(256)`, `a.cast_to(GPU::UInt8)` | the dtype, and the shape where the sizes are written as numbers |
 | `a.reshape(1, 256)` | the shape |
 | `0.5`, `3` | a Float, an Integer |
-| a local that is assigned once | what it was assigned |
+| a local that is assigned once in its scope | what it was assigned |
+
+A method's parameter, a block's parameter and the result of a method are not known:
+the build never takes one for a local of the same name somewhere else.
 
 Where the source does not tell, the build compiles for every kind of call that the place
 could be, and says so:
@@ -546,30 +549,42 @@ app.rb:44: GPU.fuse { |x, g| x * g }
     a: an array, dtype f, shape [4]
     gain: a number or an array, the source does not tell
     not known from the source: compiled for each kind of call it could be
-  compiled: 0:ee 1:eb 0:es 0:es:fi 1:be 2:eb 2:be 2:bb
+  compiled: 0:ee 1:eb 2:be 2:bb 0:es 0:es:fi
 ```
 
-That is eight kernels where the program uses one. Each costs about 2 to 3 KB in the
+That is six kernels where the program uses one. Each costs about 2 to 3 KB in the
 binary, so it is worth writing the call so that the source tells (`gain = 0.5`, or
 `.reshape` with the sizes). An array whose dtype the source does not tell is taken as
 float32; `GPU_KERNEL_DTYPES=f,b` (letters as in a [signature](#gpufuse-whole-arrays-broadcast):
-`f`, `b`, `w`, `i`) compiles for others as well. Arrays of unknown shape are tried up
-to two dimensions.
+`f`, `b`, `w`, `i`) compiles for others as well. A shape that is written is kept, and
+an array whose shape is not is given shapes that go with it, of as many dimensions or one
+more. Where no shape is written at all, up to two dimensions are tried.
 
 **Which blocks are compiled at build time.** Tracing runs the block, so the build only
 runs blocks that are plain arithmetic:
 
 - operators, numbers, and the kernel's own functions (`sin`, `where`, `iterate`, ...);
-- a local that the program assigns exactly once, as a number written out (`cutoff = 0.25`),
-  and a constant assigned at the top level in the same way;
-- a method defined at the top level of the same file that is made of the same things.
+- a local that is assigned exactly once in its scope, as a number written out
+  (`cutoff = 0.25`). Which variable a name means is as Ruby has it: a parameter named
+  `cutoff` is another variable, and is not followed;
+- a constant that the file assigns exactly once, at the top level and as a number, where
+  the block is outside every `class` and `module` (inside one, the name may mean another
+  constant);
+- a method that the file defines exactly once, at the top level, made of the same things.
 
 Any other block is left to the run-time compile, and the report says why:
 
 ```
 app.rb:79: GPU.kernel { |x| x * third }
-  left to the run-time compile: it reads the local third, which the program does not write exactly once, as a number
+  left to the run-time compile: it reads the local third, which is not a variable that the program writes exactly once, as a number
 ```
+
+So is a call whose arguments are not written out: `GPU.kernel(**opts) { }`,
+`GPU.kernel(reduce: how) { }`.
+
+Each block is traced by itself, in a run of its own, with only the numbers and methods
+it reads put before it. A block that cannot be traced after all is reported in the same
+way, and does not stop the others.
 
 The build also cannot see a block that is passed on (`GPU.kernel(&blk)`), a kernel made
 through another name (`g = GPU; g.fuse { }`), and code in files that were not named.
@@ -636,12 +651,16 @@ The table holds the GLSL as mruby prints it, so it must be made with an mruby th
 prints numbers as the device's does. CRuby does not: `100.0 / 3` is `33.333333333333336`
 there and `33.3333333333333` in mruby. In a cross build (`MRuby::CrossBuild`) the host
 build's mruby traces the blocks, so the host build needs this gem and `mruby-bin-mruby`;
-`GPU_KERNEL_TRACER=/path/to/mruby` names another one.
+`GPU_KERNEL_TRACER=/path/to/mruby` names another one. How mruby prints a number also
+depends on how it holds one: when the host build and the device's differ in
+`MRB_USE_FLOAT32`, `MRB_INT32` or the like, the build stops and asks for a tracer that is
+configured as the device's is.
 
 The table belongs to one version of this gem: when the gem changes the GLSL it prints,
 the table's kernels are no longer found, and they are compiled at run time again (or
 refused, under `strict`). A build with `GPU_KERNEL_PRECOMPILE` makes the table again
-whenever the programs or the gem change.
+whenever the programs, the gem, or one of `GPU_KERNEL_DTYPES`, `GLSLANG`,
+`GPU_KERNEL_TRACER` and `GPU_KERNEL_RUBY` change.
 
 ### The table
 
@@ -666,8 +685,13 @@ extern const size_t gpu_kernel_aot_table_size;   /* the number of records */
   program finds nothing; it cannot run something wrong. The key costs its own size:
   735 bytes for Example 1's kernel, next to 2,756 bytes of SPIR-V.
 - **The records** are in no particular order, and no GLSL appears twice. A lookup
-  compares sizes, then bytes: `gpu_kernel_aot_find(glsl, size, &spirv_size)` in
-  [src/gpu_kernel_aot.c](src/gpu_kernel_aot.c), which includes no mruby header.
+  compares sizes, then bytes: `gpu_kernel_aot_find(glsl, size, &spirv_size, &damaged)`
+  in [src/gpu_kernel_aot.c](src/gpu_kernel_aot.c), which includes no mruby header.
+- **SPIR-V that has not the form of SPIR-V is not used.** A record is checked when it is
+  found: the magic number, a whole header, and instructions whose lengths add up to the
+  size. A record that fails (a file that was cut off, or edited) counts as a kernel that
+  is not in the table, and a line on stderr says that the table is damaged. Without the
+  check a driver is handed the bytes, and may crash on them.
 - **A program has exactly one definition** of the two symbols: the file the build step
   writes, or [table/gpu_kernel_aot_empty.c](table/gpu_kernel_aot_empty.c), the table
   with nothing in it. `mrbgem.rake` compiles one of them into this gem. A program that
@@ -688,11 +712,15 @@ low.signature_for(["f", [1, 256]], ["f", [256, 1]])   # => "2:bb", without array
 ```
 
 The test of all this is `test/aot/run.sh`, which needs an mruby built with
-`GPU_KERNEL_PRECOMPILE=/path/to/mruby-gpu-kernel/test/aot/program.rb`:
+`GPU_KERNEL_PRECOMPILE` naming `test/aot/program.rb` and `test/aot/scopes.rb` (their
+full paths, with a colon between):
 
 ```sh
 test/aot/run.sh /path/to/mruby/build/host/bin/mruby    # ALL TESTS PASSED
 ```
+
+`test/aot/damaged.sh` is the test of a damaged table; `test/aot/damage.rb` makes one
+from a table file, for `GPU_KERNEL_TABLE`.
 
 ## How it fits together
 
@@ -723,7 +751,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 ## Verified on
 
 - **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 333/333 tests pass,
-  and `test/aot/run.sh` (16/16) with a table.
+  and `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6) with a table.
 - **Raspberry Pi 5** — not yet run.
 
 ## License

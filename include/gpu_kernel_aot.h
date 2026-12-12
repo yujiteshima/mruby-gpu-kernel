@@ -87,12 +87,24 @@ const char *gpu_kernel_aot_bad_setting(void);
  * *spirv_size; or NULL when the source is not in the table, or the mode is
  * GPU_KERNEL_AOT_OFF. The result points into the table and is never freed.
  *
+ * A record whose SPIR-V is damaged (gpu_kernel_aot_spirv_valid) is not
+ * returned: a driver may crash on it. *damaged, when it is not NULL, is then
+ * set to 1, and to 0 otherwise, so that the caller can say so.
+ *
  * Each call is counted as a hit or as a miss: call it once for each kernel
  * that is about to be made. */
-const uint32_t *gpu_kernel_aot_find(const char *glsl, size_t glsl_size, size_t *spirv_size);
+const uint32_t *gpu_kernel_aot_find(const char *glsl, size_t glsl_size, size_t *spirv_size,
+                                    int *damaged);
 
 /* The same, without counting, and whatever the mode is. */
-const uint32_t *gpu_kernel_aot_peek(const char *glsl, size_t glsl_size, size_t *spirv_size);
+const uint32_t *gpu_kernel_aot_peek(const char *glsl, size_t glsl_size, size_t *spirv_size,
+                                    int *damaged);
+
+/* Whether `size` bytes at `spirv` have the form of a SPIR-V module: the
+ * magic number in this machine's byte order, a whole header, and
+ * instructions whose lengths add up to the size exactly. Returns 1 or 0.
+ * It does not check what the instructions mean; the device does that. */
+int gpu_kernel_aot_spirv_valid(const uint32_t *spirv, size_t size);
 
 /* Kernels that gpu_kernel_aot_find found in the table, and kernels it did
  * not, since the program started. */

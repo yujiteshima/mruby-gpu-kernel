@@ -213,11 +213,21 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
 
   size_t spv_size = 0;
-  const uint8_t *spv = (const uint8_t *)gpu_kernel_aot_find(src, (size_t)src_len, &spv_size);
+  int damaged = 0;
+  const uint8_t *spv = (const uint8_t *)gpu_kernel_aot_find(src, (size_t)src_len, &spv_size,
+                                                            &damaged);
   uint8_t *compiled = NULL;
   if (!spv) {
     gpu_kernel_aot_mode mode = gpu_kernel_aot_get_mode();
     char what[160];
+    if (damaged) {
+      /* Said in every mode: the table is not what the build step wrote. The
+       * kernel is then one that is not in the table. */
+      fprintf(stderr, "mruby-gpu-kernel: the table has this kernel (%s), but what it holds for "
+                      "it is not SPIR-V; the table is damaged, and the kernel is not taken "
+                      "from it\n",
+              gpu_kernel_aot_describe(src, (size_t)src_len, what, sizeof(what)));
+    }
     if (mode == GPU_KERNEL_AOT_STRICT) {
       mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE),
         "this kernel (%s) is not among the %i compiled when the program was built, "
@@ -792,7 +802,7 @@ static mrb_value kernel_s_precompiled_p(mrb_state *mrb, mrb_value self) {
   mrb_int src_len;
   (void)self;
   mrb_get_args(mrb, "s", &src, &src_len);
-  return mrb_bool_value(gpu_kernel_aot_peek(src, (size_t)src_len, NULL) != NULL);
+  return mrb_bool_value(gpu_kernel_aot_peek(src, (size_t)src_len, NULL, NULL) != NULL);
 }
 
 /* GPU::Kernel.aot_hits and .aot_misses -> kernels made from the table, and

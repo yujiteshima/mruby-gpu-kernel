@@ -15,14 +15,21 @@ concurrency:
 
 jobs:
   test:
-    name: kernel (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
+    name: kernel (mruby ${{ matrix.mruby }}, ${{ matrix.os }}, Ruby ${{ matrix.ruby }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         mruby: ['3.4.0', '4.0.0']
+        ruby: ['3.4']
+        include:
+          # The oldest Ruby the build step runs on. Its Prism is 0.19.0, whose
+          # nodes differ from later ones (ConstantPathNode has no `name`).
+          - os: ubuntu-24.04
+            mruby: '4.0.0'
+            ruby: '3.3.0'
 
     steps:
       - uses: actions/checkout@v7
@@ -32,7 +39,7 @@ jobs:
       # Ruby is 3.2. This Ruby also runs mruby's rake.
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.4'
+          ruby-version: ${{ matrix.ruby }}
 
       - name: Install the toolchain and Mesa lavapipe
         run: |
@@ -72,13 +79,15 @@ jobs:
           # The test script prints a summary but exits 0 either way, so check its last line.
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test.log"
 
-      - name: Build again, with the kernels of test/aot/program.rb compiled now
+      - name: Build again, with the kernels of the test programs compiled now
         # The same build, with a table: Prism finds the program's blocks, the
         # mruby that was just built traces them, and glslangValidator compiles
         # them. Only the table and the link are new.
         run: |
           cd "$RUNNER_TEMP/mruby"
-          GPU_KERNEL_PRECOMPILE="$GITHUB_WORKSPACE/test/aot/program.rb" \
+          ruby -e 'puts "Ruby #{RUBY_VERSION}, Prism #{require("prism") && Prism::VERSION}"'
+          echo "PROGRAMS=$GITHUB_WORKSPACE/test/aot/program.rb:$GITHUB_WORKSPACE/test/aot/scopes.rb" >> "$GITHUB_ENV"
+          GPU_KERNEL_PRECOMPILE="$GITHUB_WORKSPACE/test/aot/program.rb:$GITHUB_WORKSPACE/test/aot/scopes.rb" \
             MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
           cat build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt
 
@@ -96,3 +105,71 @@ jobs:
         run: |
           "$RUNNER_TEMP/mruby/build/host/bin/mruby" test/kernel_test.rb | tee "$RUNNER_TEMP/test-aot.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-aot.log"
+
+      - name: Change a setting between builds
+        # A setting is no file, but the table must follow it: with
+        # GPU_KERNEL_DTYPES=f,b the same programs make more kernels.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mruby"
+          report=build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt
+          before=$(tail -1 "$report" | cut -d' ' -f1)
+          GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)" | tee "$RUNNER_TEMP/same.log"
+          ! grep -q '^PRECOMPILE' "$RUNNER_TEMP/same.log"     # nothing changed: the table is kept
+          GPU_KERNEL_DTYPES=f,b GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          after=$(tail -1 "$report" | cut -d' ' -f1)
+          echo "kernels in the table: $before, and $after with GPU_KERNEL_DTYPES=f,b"
+          [ "$after" -gt "$before" ]
+          "$GITHUB_WORKSPACE/test/aot/run.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/aot-fb.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-fb.log"
+          GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          [ "$(tail -1 "$report" | cut -d' ' -f1)" -eq "$before" ]
+          cp build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_table_*.c "$RUNNER_TEMP/table.c"
+
+      - name: Build with a table that was made before, and with a damaged one
+        # GPU_KERNEL_TABLE compiles a table file in, with no Prism, no tracing
+        # and no glslang. A table whose SPIR-V is damaged must be reported and
+        # passed over: a driver may crash on such bytes.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mruby"
+          ruby "$GITHUB_WORKSPACE/test/aot/damage.rb" "$RUNNER_TEMP/table.c" "$RUNNER_TEMP/damaged.c"
+          GPU_KERNEL_TABLE="$RUNNER_TEMP/damaged.c" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          "$GITHUB_WORKSPACE/test/aot/damaged.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/damaged.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/damaged.log"
+          GPU_KERNEL_TABLE="$RUNNER_TEMP/table.c" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          "$GITHUB_WORKSPACE/test/aot/run.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/aot-table.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-table.log"
+
+      - name: A cross build, whose table the host build's mruby makes
+        # The "device" is this machine again, so that its mruby can be run. A
+        # device that holds numbers in another way than the host must be
+        # refused: the host's mruby would print other GLSL than the device's.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mruby"
+          {
+            echo "MRuby::Build.new do |conf|"
+            echo "  toolchain :gcc"
+            echo "  conf.gembox 'default'"
+            echo "  conf.gem '$GITHUB_WORKSPACE'"
+            echo "end"
+            echo "MRuby::CrossBuild.new('device') do |conf|"
+            echo "  toolchain :gcc"
+            echo "  conf.gembox 'default'"
+            echo "  conf.defines << 'MRB_USE_FLOAT32' if ENV['DEVICE_FLOAT32']"
+            echo "  conf.gem '$GITHUB_WORKSPACE' do |g|"
+            echo "    g.precompile '$GITHUB_WORKSPACE/test/aot/program.rb', '$GITHUB_WORKSPACE/test/aot/scopes.rb'"
+            echo "  end"
+            echo "end"
+          } > "$RUNNER_TEMP/cross_config.rb"
+          MRUBY_BUILD_DIR="$RUNNER_TEMP/cross" MRUBY_CONFIG="$RUNNER_TEMP/cross_config.rb" rake -j"$(nproc)"
+          grep 'traced by' "$RUNNER_TEMP/cross/device/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt"
+          "$GITHUB_WORKSPACE/test/aot/run.sh" "$RUNNER_TEMP/cross/device/bin/mruby" | tee "$RUNNER_TEMP/aot-cross.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-cross.log"
+          touch "$GITHUB_WORKSPACE/test/aot/scopes.rb"
+          if DEVICE_FLOAT32=1 MRUBY_BUILD_DIR="$RUNNER_TEMP/cross" MRUBY_CONFIG="$RUNNER_TEMP/cross_config.rb" \
+               rake -j"$(nproc)" > "$RUNNER_TEMP/float32.log" 2>&1; then
+            echo "a device with MRB_USE_FLOAT32 was not refused"; exit 1
+          fi
+          grep 'do not hold numbers alike' "$RUNNER_TEMP/float32.log"

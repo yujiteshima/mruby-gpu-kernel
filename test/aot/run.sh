@@ -4,9 +4,10 @@
 #   test/aot/run.sh /path/to/bin/mruby
 #
 # The mruby must have been built with GPU_KERNEL_PRECOMPILE naming
-# test/aot/program.rb (see "Compiling kernels when the program is built" in
-# the README). glslangValidator must be on PATH: the test compares the table
-# with the run-time compile, and then takes the compiler away.
+# test/aot/program.rb and test/aot/scopes.rb, separated by a colon (see
+# "Compiling kernels when the program is built" in the README).
+# glslangValidator must be on PATH: the test compares the table with the
+# run-time compile, and then takes the compiler away.
 #
 # Ends with ALL TESTS PASSED, or with SOME TESTS FAILED and status 1.
 
@@ -78,6 +79,12 @@ check "no compiler: a kernel that is not in the table raises GPU::CompileError, 
 GPU_KERNEL_AOT=sometimes "$mruby" "$program" > "$out/bad.txt" 2> "$out/bad.err"
 [ $? -eq 0 ] && grep -q 'GPU_KERNEL_AOT=sometimes is not auto, warn, strict or off' "$out/bad.err" && cmp -s "$out/bad.txt" "$out/strict.txt"
 check "a mode that is none is reported, and taken as auto" $? "$out/bad.err"
+
+# 5. What the build step may and may not assume (scopes.rb says, case by case,
+# where each kernel must come from).
+"$mruby" "$here/scopes.rb" > "$out/scopes.txt" 2> "$out/scopes.err"
+[ $? -eq 0 ] && grep -qx 'ALL SCOPE TESTS PASSED' "$out/scopes.txt"
+check "scopes.rb: the build step compiled what it could tell, and nothing in place of what it could not" $? "$out/scopes.txt" "$out/scopes.err"
 
 echo
 echo "$((pass + fail)) tests, $pass passed, $fail failed"

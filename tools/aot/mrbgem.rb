@@ -112,14 +112,23 @@ module GPUKernelAOTBuild
     tool = "#{spec.dir}/tools/aot/gpu-kernel-aot"
     # What the table depends on: the programs, the tool, and the gem's own
     # code, which decides the GLSL and the signatures.
+    # And the settings: they are no files, so they are written to one, which
+    # changes only when a setting does. Without it a build with another
+    # GPU_KERNEL_DTYPES would keep the table of the build before.
+    ruby = env('GPU_KERNEL_RUBY') || RbConfig.ruby
+    dtypes = env('GPU_KERNEL_DTYPES')
+    settings = "#{state[:dir]}/table.settings"
+    text = "ruby #{ruby}\ndtypes #{dtypes}\nglslang #{env('GLSLANG')}\ntracer #{env('GPU_KERNEL_TRACER')}\n"
+    unless File.exist?(settings) && File.read(settings) == text
+      FileUtils.mkdir_p state[:dir]
+      File.write(settings, text)
+    end
     inputs = programs + Dir["#{spec.dir}/tools/aot/*"] + Dir["#{spec.dir}/mrblib/*.rb"] +
-             Dir["#{spec.dir}/src/*.{c,h}"] + [MRUBY_CONFIG]
+             Dir["#{spec.dir}/src/*.{c,h}"] + [MRUBY_CONFIG, settings]
     Rake::FileTask.define_task source => inputs do |t|
       tracer = GPUKernelAOTBuild.tracer(state)
       FileUtils.mkdir_p File.dirname(t.name)
-      command = [GPUKernelAOTBuild.env('GPU_KERNEL_RUBY') || RbConfig.ruby, tool,
-                 '--mruby', tracer, '--out', t.name, '--report', report]
-      dtypes = GPUKernelAOTBuild.env('GPU_KERNEL_DTYPES')
+      command = [ruby, tool, '--mruby', tracer, '--out', t.name, '--report', report]
       command += ['--dtypes', dtypes] if dtypes
       command += programs
       puts "PRECOMPILE #{programs.join(' ')}"
@@ -133,6 +142,15 @@ module GPUKernelAOTBuild
       puts File.read(report)
     end
     use(state, source)
+  end
+
+  # The settings of a build that decide how a Float or an Integer is held,
+  # and so how it is printed.
+  def number_settings(build)
+    defines = [build.defines, build.cc.defines].flatten.map(&:to_s)
+    wanted = /\AMRB_(USE_FLOAT32|NO_FLOAT|INT16|INT32|INT64|WORD_BOXING|NAN_BOXING|NO_BOXING|WORDBOX_NO_FLOAT_TRUNCATE)\b/
+    found = defines.select { |d| d =~ wanted }.sort.uniq
+    found.empty? ? ['(the defaults)'] : found
   end
 
   # The mruby that traces the blocks.
@@ -149,6 +167,16 @@ module GPUKernelAOTBuild
         fail 'mruby-gpu-kernel: a cross build needs an mruby of the build machine that has ' \
              'mruby-gpu-kernel, to trace the kernels: add the gem and mruby-bin-mruby to the ' \
              'host build, or name one with GPU_KERNEL_TRACER'
+      end
+      # The table is keyed by text that holds the block's numbers as mruby
+      # prints them, and these settings change how a number is held.
+      theirs = number_settings(host)
+      ours = number_settings(build)
+      unless theirs == ours
+        fail "mruby-gpu-kernel: the host build (#{theirs.join(' ')}) and the build " \
+             "#{build.name} (#{ours.join(' ')}) do not hold numbers alike, so the host's mruby " \
+             'would print kernels that the device does not look for; name an mruby that is ' \
+             'configured as the device\'s with GPU_KERNEL_TRACER'
       end
       Rake::Task[exe].invoke
       return exe
