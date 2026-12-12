@@ -842,8 +842,8 @@ assert_array("SFloat: int32((index - 7) / 2) divides floats, then truncates", GP
              GPU::SFloat.new(4).fill(0).map { |x| int32((index - 7) / 2) })
 assert_array("SFloat: int32(x) + index / 2 divides floats, and an integer takes it truncated",
              GPU::Int32, [5, 5, 6, 6], GPU::SFloat.new(4).fill(5).map { |x| int32(x) + index / 2 })
-assert_array("SFloat: int32(x) + index / 0 is saturated, not undefined", GPU::Int32, [5, 2147483647],
-             GPU::SFloat.new(2).fill(5).map { |x| where(index > 0, int32(x) * 0 + index / 0, int32(x)) })
+assert_array("SFloat: a float too large for an integer is saturated, as int32() does", GPU::Int32,
+             [5, 2147483647], GPU::SFloat.new(2).fill(5).map { |x| int32(x) + index * 65536 * 65536 })
 assert_array("SFloat: int32(x) + index stays an integer", GPU::Int32, [5, 6, 7, 8],
              GPU::SFloat.new(4).fill(5).map { |x| int32(x) + index })
 assert_array("Int32: x + (index < 2) compares integers", GPU::Int32, [1, 1, 0, 0],
