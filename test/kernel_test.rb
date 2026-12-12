@@ -898,6 +898,102 @@ if Object.respond_to?(:const_defined?) && Object.const_defined?(:Rational)
                GPU::Int32[8].map { |x| x * Rational(1, 4) })
 end
 
+# ---- kernels compiled when the program was built ----
+# The table itself is tested by test/aot/run.sh, with a build that has one.
+# Here: what is the same with and without a table.
+
+# GPU::Fused#signature_for is #signature's rule for arguments that are
+# described instead of given. The build step relies on the two agreeing.
+def described(arg)
+  return arg unless arg.is_a?(GPU::NArray)
+  ["fbwi"[GPU.dtype_code(arg)], arg.shape]
+end
+
+sig2 = GPU.fuse { |x, y| x + y }
+sig_place = GPU.fuse { |x, y| x + y + col }
+sig_calls = [
+  [GPU::SFloat.new(1, 3).seq, GPU::SFloat.new(2, 1).seq],
+  [GPU::SFloat.new(2, 3).seq, GPU::SFloat.new(2, 3).seq],
+  [GPU::SFloat.new(2, 3).seq, GPU::SFloat.new(3).seq],
+  [GPU::SFloat.new(3).seq, GPU::SFloat.new(2, 3).seq],
+  [GPU::SFloat.new(1, 1).seq, GPU::SFloat.new(1).seq],
+  [GPU::SFloat.new(4).seq, 0.5],
+  [GPU::SFloat.new(4).seq, 2],
+  [3, GPU::UInt8.cast([[1, 2], [3, 4]])],
+  [GPU::UInt16.cast([1, 2, 3]), GPU::Int32.cast([[1], [2]])],
+  [GPU::UInt8.new(2, 1, 3), GPU::SFloat.new(4, 1)],
+]
+[sig2, sig_place].each_with_index do |fused, n|
+  wrong = sig_calls.reject do |args|
+    fused.signature(*args) == fused.signature_for(*args.map { |a| described(a) })
+  end
+  assert_true("signature_for agrees with signature (#{n == 0 ? 'no index' : 'a block that reads col'})",
+              wrong.empty?,
+              wrong.map { |args| args.map { |a| described(a) }.inspect }.join("; "))
+end
+assert_true("signature_for needs no arrays",
+            sig2.signature_for(["f", [1, 256]], ["f", [256, 1]]) == "2:bb" &&
+            sig2.signature_for(["b", [3]], 2) == "0:es:bi" &&
+            sig_place.signature_for(["f", [4, 4]], 0.5) == "2:es",
+            sig2.signature_for(["f", [1, 256]], ["f", [256, 1]]))
+assert_raise_with("signature_for: shapes that do not broadcast -> GPU::ShapeError, as in a call",
+                  GPU::ShapeError, "[3]", "[2]") { sig2.signature_for(["f", [3]], ["f", [2]]) }
+assert_raise_with("signature_for: numbers alone -> ArgumentError", ArgumentError, "at least one array") do
+  sig2.signature_for(1.0, 2)
+end
+assert_raise_with("signature_for: an unknown dtype letter -> ArgumentError", ArgumentError, "argument 2") do
+  sig2.signature_for(["f", [3]], ["x", [3]])
+end
+assert_raise_with("signature_for: a shape that is none -> ArgumentError", ArgumentError, "argument 1") do
+  sig2.signature_for(["f", [3, -1]], 1.0)
+end
+assert_raise("signature_for: more dimensions than an array has -> ArgumentError", ArgumentError) do
+  sig2.signature_for(["f", [1, 2, 3, 4, 5]], 1.0)
+end
+assert_raise("signature_for: an array given instead of described -> ArgumentError", ArgumentError) do
+  sig2.signature_for(GPU::SFloat[1, 2], 1.0)
+end
+assert_raise_with("signature_for checks the number of arguments", ArgumentError, "2 argument(s)") do
+  sig2.signature_for(["f", [3]])
+end
+
+# The mode: what happens to a kernel that is not in the table.
+aot_mode = GPU::Kernel.aot_mode
+assert_true("aot_mode is one of the four modes", [:auto, :warn, :strict, :off].include?(aot_mode),
+            aot_mode.inspect)
+assert_true("the table's size is an Integer", GPU::Kernel.precompiled.is_a?(Integer) &&
+            GPU::Kernel.precompiled >= 0, GPU::Kernel.precompiled.inspect)
+assert_raise_with("aot_mode= refuses a name that is no mode", ArgumentError, ":sometimes") do
+  GPU::Kernel.aot_mode = :sometimes
+end
+assert_true("aot_mode is unchanged by a refused value", GPU::Kernel.aot_mode == aot_mode)
+
+# A kernel that no table can hold: the build step does not read this file.
+GPU::Kernel.aot_mode = :strict
+aot_misses = GPU::Kernel.aot_misses
+assert_raise_with("strict: a kernel that is not in the table is not compiled",
+                  GPU::CompileError, "GPU_KERNEL_AOT=strict", "GPU.kernel") do
+  GPU.kernel { |x| x * 1234.5 + 6 }
+end
+assert_raise_with("strict: the same for GPU.fuse, and the message names the signature",
+                  GPU::CompileError, "GPU.fuse (0:es)") do
+  GPU.fuse { |x, y| x * 1234.5 + y }.call(GPU::SFloat[1.0], 2.0)
+end
+assert_true("strict: both were counted as misses", GPU::Kernel.aot_misses == aot_misses + 2,
+            "#{GPU::Kernel.aot_misses} after #{aot_misses}")
+GPU::Kernel.aot_mode = "off"
+assert_true("aot_mode= takes a String too", GPU::Kernel.aot_mode == :off)
+GPU::Kernel.aot_mode = :auto
+aot_hits = GPU::Kernel.aot_hits
+late = GPU.kernel { |x| x * 1234.5 + 6 }
+assert_array("auto: the kernel that strict refused is compiled now", GPU::SFloat, [1240.5],
+             late.call(GPU::SFloat[1.0]))
+assert_true("it says that glslang made it", late.precompiled? == false &&
+            GPU::Kernel.precompiled?(late.glsl) == false &&
+            GPU::Kernel.aot_misses == aot_misses + 3 && GPU::Kernel.aot_hits == aot_hits,
+            [late.precompiled?, GPU::Kernel.aot_misses, GPU::Kernel.aot_hits].inspect)
+GPU::Kernel.aot_mode = aot_mode
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

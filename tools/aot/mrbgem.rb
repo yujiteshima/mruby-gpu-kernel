@@ -1,0 +1,176 @@
+# The table of kernels, as part of the mruby build. mrbgem.rake loads this.
+#
+# The gem is always built with exactly one table (include/gpu_kernel_aot.h):
+#
+#   the empty one       table/gpu_kernel_aot_empty.c; nothing was asked for
+#   one made here       GPU_KERNEL_PRECOMPILE names the programs, or the
+#                       build_config.rb says `precompile 'program.rb'`
+#   one made elsewhere  GPU_KERNEL_TABLE names the C file, or the
+#                       build_config.rb says `kernel_table 'table.c'`
+#
+# Making a table needs an mruby that has this gem, to trace the blocks: the
+# text of a kernel has to be what the program prints on the device. In a
+# build for the machine that builds, that is the mruby being built. But that
+# mruby is linked with the table, so it cannot make it. The tracer is
+# therefore a second executable, linked from the same objects with the empty
+# table in place of the one that is being made. In a cross build the tracer is
+# the host build's mruby. GPU_KERNEL_TRACER names another one.
+
+require 'digest'
+require 'rbconfig'
+
+module GPUKernelAOTBuild
+  module_function
+
+  # An environment variable that is set and not empty. `VAR= rake` sets it to
+  # "", which is true in Ruby, and File.expand_path("") is the current
+  # directory.
+  def env(name)
+    value = ENV[name]
+    value.nil? || value.strip.empty? ? nil : value
+  end
+
+  def setup(spec)
+    dir = "#{spec.build_dir}/aot"
+    state = { spec: spec, dir: dir, empty: "#{spec.dir}/table/gpu_kernel_aot_empty.c" }
+    state[:source] = state[:empty]
+    header = "#{spec.dir}/include/gpu_kernel_aot.h"
+
+    # The table's object, whichever table it is. It is made again when another
+    # table is chosen, although that table's file may be the older one: the
+    # choice is written to a file, which changes only when the choice does.
+    choice = "#{dir}/table.choice"
+    object = spec.objfile("#{dir}/table")
+    state[:object] = object
+    Rake::FileTask.define_task object => [state[:empty], header, choice] do |t|
+      spec.cc.run t.name, state[:source], [], ["#{spec.dir}/include"]
+    end
+    Rake::FileTask.define_task choice => "gpu_kernel_aot_choice:#{spec.build.name}"
+    Rake::Task.define_task "gpu_kernel_aot_choice:#{spec.build.name}" do |t|
+      def t.timestamp; Time.at(0) end
+      unless File.exist?(choice) && File.read(choice) == state[:source]
+        FileUtils.mkdir_p dir
+        File.write(choice, state[:source])
+      end
+    end
+    spec.objs << object
+
+    # The empty table again, under a name of its own, for the tracer.
+    state[:empty_object] = spec.objfile("#{dir}/table_empty")
+    Rake::FileTask.define_task state[:empty_object] => [state[:empty], header] do |t|
+      spec.cc.run t.name, state[:empty], [], ["#{spec.dir}/include"]
+    end
+
+    spec.define_singleton_method(:precompile) do |*programs|
+      if GPUKernelAOTBuild.env('GPU_KERNEL_PRECOMPILE') || GPUKernelAOTBuild.env('GPU_KERNEL_TABLE')
+        next   # the environment has the last word
+      end
+      GPUKernelAOTBuild.precompile(state, programs.flatten)
+    end
+    spec.define_singleton_method(:kernel_table) do |path|
+      if GPUKernelAOTBuild.env('GPU_KERNEL_PRECOMPILE') || GPUKernelAOTBuild.env('GPU_KERNEL_TABLE')
+        next
+      end
+      GPUKernelAOTBuild.given(state, path)
+    end
+
+    programs = env('GPU_KERNEL_PRECOMPILE')
+    table = env('GPU_KERNEL_TABLE')
+    if programs && table
+      fail 'mruby-gpu-kernel: GPU_KERNEL_PRECOMPILE and GPU_KERNEL_TABLE are both set; ' \
+           'name the programs, or a table that is already made'
+    end
+    precompile(state, programs.split(File::PATH_SEPARATOR)) if programs
+    given(state, table) if table
+  end
+
+  # Make `source` the gem's table.
+  def use(state, source)
+    state[:source] = source
+    Rake::Task[state[:object]].enhance([source])
+  end
+
+  # A table that was made elsewhere, for a build machine that cannot make it
+  # (no Ruby with Prism).
+  def given(state, path)
+    source = File.expand_path(path)
+    fail "mruby-gpu-kernel: the table #{source} is not a file" unless File.file?(source)
+    use(state, source)
+  end
+
+  # A table made here, from these programs.
+  def precompile(state, programs)
+    spec = state[:spec]
+    programs = programs.map { |p| File.expand_path(p) }
+    missing = programs.reject { |p| File.file?(p) }
+    fail "mruby-gpu-kernel: no such program to precompile: #{missing.join(', ')}" unless missing.empty?
+
+    # Named after the programs: another list of programs is another table.
+    name = Digest::SHA256.hexdigest(programs.join("\n"))[0, 12]
+    source = "#{state[:dir]}/gpu_kernel_aot_table_#{name}.c"
+    report = "#{state[:dir]}/gpu_kernel_aot_report.txt"
+    tool = "#{spec.dir}/tools/aot/gpu-kernel-aot"
+    # What the table depends on: the programs, the tool, and the gem's own
+    # code, which decides the GLSL and the signatures.
+    inputs = programs + Dir["#{spec.dir}/tools/aot/*"] + Dir["#{spec.dir}/mrblib/*.rb"] +
+             Dir["#{spec.dir}/src/*.{c,h}"] + [MRUBY_CONFIG]
+    Rake::FileTask.define_task source => inputs do |t|
+      tracer = GPUKernelAOTBuild.tracer(state)
+      FileUtils.mkdir_p File.dirname(t.name)
+      command = [GPUKernelAOTBuild.env('GPU_KERNEL_RUBY') || RbConfig.ruby, tool,
+                 '--mruby', tracer, '--out', t.name, '--report', report]
+      dtypes = GPUKernelAOTBuild.env('GPU_KERNEL_DTYPES')
+      command += ['--dtypes', dtypes] if dtypes
+      command += programs
+      puts "PRECOMPILE #{programs.join(' ')}"
+      unless system(*command)
+        FileUtils.rm_f t.name
+        fail 'mruby-gpu-kernel: the kernels could not be compiled when the program was built ' \
+             '(the message is above). The build step needs Ruby 3.3 or later (Prism) and ' \
+             'glslangValidator; on a machine without them, make the table elsewhere and name ' \
+             'it with GPU_KERNEL_TABLE.'
+      end
+      puts File.read(report)
+    end
+    use(state, source)
+  end
+
+  # The mruby that traces the blocks.
+  def tracer(state)
+    named = env('GPU_KERNEL_TRACER')
+    return File.expand_path(named) if named
+
+    spec = state[:spec]
+    build = spec.build
+    if build.kind_of?(MRuby::CrossBuild)
+      host = MRuby.targets['host']
+      exe = host && host.exefile("#{host.build_dir}/bin/mruby")
+      unless exe && host.gems.any? { |g| g.name == spec.name } && Rake::Task.task_defined?(exe)
+        fail 'mruby-gpu-kernel: a cross build needs an mruby of the build machine that has ' \
+             'mruby-gpu-kernel, to trace the kernels: add the gem and mruby-bin-mruby to the ' \
+             'host build, or name one with GPU_KERNEL_TRACER'
+      end
+      Rake::Task[exe].invoke
+      return exe
+    end
+
+    bin = build.gems.find { |g| g.name == 'mruby-bin-mruby' }
+    unless bin
+      fail 'mruby-gpu-kernel: this build has no mruby-bin-mruby to trace the kernels with: ' \
+           'add it, or name an mruby that has mruby-gpu-kernel with GPU_KERNEL_TRACER'
+    end
+    # Everything libmruby is made of, with the empty table for the one that
+    # is being made, and the objects of bin/mruby itself.
+    library = build.libmruby_objs.flatten - [state[:object]] + [state[:empty_object]]
+    program = Dir["#{bin.dir}/tools/mruby/*.{c,cpp,cxx,cc}"].map do |f|
+      build.objfile(f.pathmap("#{bin.build_dir}/tools/mruby/%n"))
+    end
+    (library + program).each { |o| Rake::Task[o].invoke }
+    archive = build.libfile("#{state[:dir]}/libmruby-tracer")
+    exe = build.exefile("#{state[:dir]}/mruby-tracer")
+    FileUtils.rm_f archive    # the archiver adds to an archive that is there
+    build.archiver.run archive, library
+    build.linker.run exe, program + [archive], *build.gems.linker_attrs(bin)
+    exe
+  end
+end

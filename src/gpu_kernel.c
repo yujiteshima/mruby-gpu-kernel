@@ -25,18 +25,31 @@
  * We shell out to glslangValidator rather than linking glslang, so the link
  * dependency stays libvulkan only -- and the compiler is already required to
  * build mruby-gpu-narray's own shaders.
+ *
+ * A kernel whose GLSL is in the table of kernels that were compiled when the
+ * program was built (include/gpu_kernel_aot.h) is not compiled here: its
+ * pipeline is made from the table's SPIR-V, and glslangValidator is not run.
+ *
+ * This file is the binding for mruby: arguments, exceptions, classes. What
+ * needs no mruby is in gpu_kernel_aot.c (the table) and gpu_kernel_fuse.c
+ * (the signature of a GPU.fuse call).
  */
+#include <gpu_kernel_aot.h>
 #include <gpu_runtime.h>
 #include <mruby/class.h>
 #include <mruby/data.h>
 #include <mruby/error.h>
 #include <mruby/hash.h>
 #include <mruby/string.h>
+#include <mruby/array.h>
 #include <mruby/variable.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include "gpu_kernel_fuse.h"
 
 /* Matches GPU::Kernel::REDUCE in mrblib/gpu_kernel.rb. */
 enum { REDUCE_NONE = 0, REDUCE_SUM = 1, REDUCE_MIN = 2, REDUCE_MAX = 3 };
@@ -50,6 +63,7 @@ typedef struct {
   gpu_rt_dtype in_dtype[2];   /* what the shader reads its inputs as (not for a fused kernel) */
   gpu_rt_dtype out_dtype;     /* what it writes */
   int shape;    /* the block reads index(d): the push constants carry the shape */
+  int precompiled;   /* its SPIR-V came from the table, not from glslangValidator */
 } GpuKernel;
 
 /* Push constants of a kernel whose block reads index(d): n, then s0, s1, e1,
@@ -103,24 +117,14 @@ static uint8_t *read_file(const char *path, size_t *size) {
 
 /* ---- mruby surface ---- */
 
-/* GLSL source -> a GPU::Kernel of class `klass`, whose layout is `inputs` + 1
- * storage buffers and `words` 32-bit words of push constants.
+/* GLSL source -> SPIR-V, by glslangValidator. The caller frees the result.
  *
  * Raises GPU::CompileError carrying glslang's own output, so a bad block reads
  * like a Ruby error rather than a silent failure. The class is
  * mruby-gpu-runtime's, a GPU::Error.
- *
- * Starts the device if nothing has used the GPU yet.
  */
-static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
-                                const char *src, mrb_int src_len,
-                                int inputs, int reduce, int words, int fused,
-                                mrb_int in_dtypes, mrb_int out_dtype, int shape) {
-  if (out_dtype < 0 || out_dtype >= GPU_RT_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown dtype codes %i and %i", in_dtypes, out_dtype);
-  }
+static uint8_t *glsl_to_spirv(mrb_state *mrb, const char *src, mrb_int src_len, size_t *size) {
   struct RClass *cerr = gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE);
-  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
 
   const char *tmpdir = getenv("TMPDIR");
   if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
@@ -149,8 +153,27 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
 
   if (rc != 0) {
     uint8_t *log = read_file(log_path, NULL);
-    mrb_value msg = mrb_str_new_cstr(mrb, log ? (const char *)log
-      : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+    mrb_value msg;
+    if (rc != -1 && WIFEXITED(rc) && (WEXITSTATUS(rc) == 126 || WEXITSTATUS(rc) == 127)) {
+      /* The shell's status for a command it could not find or run. Without
+       * this the message would be the shell's alone ("sh: ...: not found"). */
+      char what[160];
+      msg = mrb_str_new_lit(mrb, "this kernel (");
+      mrb_str_cat_cstr(mrb, msg, gpu_kernel_aot_describe(src, (size_t)src_len, what, sizeof(what)));
+      mrb_str_cat_lit(mrb, msg, ") was not compiled when the program was built, and the GLSL "
+                                "compiler could not be run now (");
+      mrb_str_cat_cstr(mrb, msg, glslang);
+      mrb_str_cat_lit(mrb, msg, "): install glslang (glslangValidator on PATH), name the compiler "
+                                "with GLSLANG=, or compile the kernel when the program is built "
+                                "(GPU_KERNEL_PRECOMPILE; see the README)");
+      if (log && *log) {
+        mrb_str_cat_lit(mrb, msg, "\n");
+        mrb_str_cat_cstr(mrb, msg, (const char *)log);
+      }
+    } else {
+      msg = mrb_str_new_cstr(mrb, log ? (const char *)log
+        : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+    }
     free(log);
     remove(comp_path);
     remove(log_path);
@@ -158,14 +181,57 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, cerr, msg));
   }
 
-  size_t spv_size = 0;
-  uint8_t *spv = read_file(spv_path, &spv_size);
+  uint8_t *spv = read_file(spv_path, size);
   remove(comp_path);
   remove(log_path);
   remove(spv_path);
   if (!spv) {
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, cerr, mrb_str_new_cstr(mrb,
       "glslangValidator reported success but its SPIR-V output could not be read")));
+  }
+  return spv;
+}
+
+/* GLSL source -> a GPU::Kernel of class `klass`, whose layout is `inputs` + 1
+ * storage buffers and `words` 32-bit words of push constants.
+ *
+ * The SPIR-V is the table's when the source is in the table of kernels that
+ * were compiled when the program was built; otherwise the source is compiled
+ * here, by glslangValidator. What a miss does besides is GPU_KERNEL_AOT's to
+ * say (GPU::Kernel.aot_mode): nothing, a line on stderr, or an error in
+ * place of the compile.
+ *
+ * Starts the device if nothing has used the GPU yet.
+ */
+static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
+                                const char *src, mrb_int src_len,
+                                int inputs, int reduce, int words, int fused,
+                                mrb_int in_dtypes, mrb_int out_dtype, int shape) {
+  if (out_dtype < 0 || out_dtype >= GPU_RT_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown dtype codes %i and %i", in_dtypes, out_dtype);
+  }
+  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
+
+  size_t spv_size = 0;
+  const uint8_t *spv = (const uint8_t *)gpu_kernel_aot_find(src, (size_t)src_len, &spv_size);
+  uint8_t *compiled = NULL;
+  if (!spv) {
+    gpu_kernel_aot_mode mode = gpu_kernel_aot_get_mode();
+    char what[160];
+    if (mode == GPU_KERNEL_AOT_STRICT) {
+      mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE),
+        "this kernel (%s) is not among the %i compiled when the program was built, "
+        "and GPU_KERNEL_AOT=strict does not compile it now",
+        gpu_kernel_aot_describe(src, (size_t)src_len, what, sizeof(what)),
+        (mrb_int)gpu_kernel_aot_table_size);
+    }
+    if (mode == GPU_KERNEL_AOT_WARN) {
+      fprintf(stderr, "mruby-gpu-kernel: compiling a kernel now (%s): it is not among the %lu "
+                      "compiled when the program was built\n",
+              gpu_kernel_aot_describe(src, (size_t)src_len, what, sizeof(what)),
+              (unsigned long)gpu_kernel_aot_table_size);
+    }
+    spv = compiled = glsl_to_spirv(mrb, src, src_len, &spv_size);
   }
 
   /* (a, out) or (a, b, out) with { uint n; } as push constants; a fused
@@ -182,12 +248,15 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
   gpu_rt_error err;
   gpu_rt_pipeline *pipeline = gpu_rt_pipeline_create(mrb, ctx, spv, spv_size, &layout,
                                                      fused ? "fuse" : "kernel", &err);
-  free(spv);
+  int precompiled = compiled == NULL;
+  free(compiled);
   if (!pipeline) {
-    char msg[256];
+    char msg[320];
     snprintf(msg, sizeof(msg),
-      "SPIR-V compiled but the compute pipeline could not be created: "
-      "%s failed: %s (VkResult %d)", err.operation, err.reason, (int)err.vk_result);
+      "%s but the compute pipeline could not be created: "
+      "%s failed: %s (VkResult %d)",
+      precompiled ? "the SPIR-V was made when the program was built" : "SPIR-V compiled",
+      err.operation, err.reason, (int)err.vk_result);
     mrb_exc_raise(mrb, mrb_exc_new_str(mrb, gpu_rt_error_class(mrb, err.kind),
                                        mrb_str_new_cstr(mrb, msg)));
   }
@@ -202,6 +271,7 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
   k->in_dtype[1] = (gpu_rt_dtype)((in_dtypes >> 2) & 3);
   k->out_dtype = (gpu_rt_dtype)out_dtype;
   k->shape = shape;
+  k->precompiled = precompiled;
 
   struct RObject *obj = (struct RObject *)mrb_obj_alloc(mrb, MRB_TT_CDATA, klass);
   mrb_value kernel = mrb_obj_value(obj);
@@ -442,27 +512,26 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
  *     s<i>                   for each `s` argument i, the float
  *
  * GPU::Fused.source_for (mrblib/gpu_kernel.rb) declares the same block.
+ *
+ * The rule itself is gpu_kernel_fuse_plan_make (gpu_kernel_fuse.c), which
+ * takes a description of the arguments. Here the description is made: from
+ * the arguments of a call, or for GPU::Fused#signature_for from shapes that
+ * the build step read in the program's source.
  */
-#define FUSE_MAX_ARGS 16
-#define FUSE_MAX_WORDS (GPU_RT_MAX_DIMS + FUSE_MAX_ARGS * GPU_RT_MAX_DIMS)
+#define FUSE_MAX_ARGS GPU_KERNEL_FUSE_MAX_ARGS
+#define FUSE_MAX_WORDS GPU_KERNEL_FUSE_MAX_WORDS
+
+/* The core has its own name for the runtime's limit, so that it needs no
+ * header of the runtime. */
+typedef char fuse_dims_agree[GPU_KERNEL_FUSE_MAX_DIMS == GPU_RT_MAX_DIMS ? 1 : -1];
 
 typedef struct {
-  int arrays;                               /* arguments that are arrays */
   gpu_rt_buffer *bufs[FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
-  uint32_t ndim;                            /* of the result */
-  uint32_t shape[GPU_RT_MAX_DIMS];
-  size_t count;                             /* elements of the result */
-  char sig[2 * FUSE_MAX_ARGS + 8];
-  uint32_t words[FUSE_MAX_WORDS];
-  int nwords;
+  gpu_kernel_fuse_plan plan;
 } FusePlan;
 
-/* Fill `plan` from the arguments of a call. Raises for arguments that are not
- * arrays or numbers, and for shapes that do not broadcast. Allocates only to
- * raise, and never reads `argv` after that, so the caller may pass the VM's
- * own argument pointer. */
-static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb_int argc,
-                      FusePlan *plan) {
+/* The arity of a GPU::Fused, checked against a call with `argc` arguments. */
+static void fuse_check_arity(mrb_state *mrb, mrb_value self, mrb_int argc) {
   mrb_value arity_v = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@arity"));
   if (!mrb_integer_p(arity_v)) {
     mrb_raise(mrb, E_TYPE_ERROR, "a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new");
@@ -477,43 +546,52 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
       "this fused expression takes %i argument(s) (its block has that many parameters), got %i",
       arity, argc);
   }
+}
+
+/* Run the rule on a description of the arguments, and raise what it refuses. */
+static void fuse_make(mrb_state *mrb, mrb_value self, const gpu_kernel_fuse_arg *args,
+                      mrb_int argc, gpu_kernel_fuse_plan *plan) {
+  int coords = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@coords")));
+  char message[1024];
+  struct RClass *klass = NULL;
+  switch (gpu_kernel_fuse_plan_make(args, (int)argc, coords, plan, message, sizeof(message))) {
+    case GPU_KERNEL_FUSE_OK: return;
+    case GPU_KERNEL_FUSE_SHAPE: klass = gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE); break;
+    case GPU_KERNEL_FUSE_RANGE: klass = E_RANGE_ERROR; break;
+    default: klass = E_ARGUMENT_ERROR; break;
+  }
+  mrb_exc_raise(mrb, mrb_exc_new_str(mrb, klass, mrb_str_new_cstr(mrb, message)));
+}
+
+/* Fill `plan` from the arguments of a call. Raises for arguments that are not
+ * arrays or numbers, and for shapes that do not broadcast. Allocates only to
+ * raise, and never reads `argv` after that, so the caller may pass the VM's
+ * own argument pointer. */
+static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb_int argc,
+                      FusePlan *plan) {
+  fuse_check_arity(mrb, self, argc);
 
   struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
-  char kind[FUSE_MAX_ARGS];
-  char letter[FUSE_MAX_ARGS];       /* the dtype: f, b, w or i */
-  mrb_bool integer[FUSE_MAX_ARGS];  /* a number that is an Integer */
-  mrb_int ival[FUSE_MAX_ARGS];
-  float scalar[FUSE_MAX_ARGS];
-  mrb_bool int_arrays = FALSE;
-  gpu_rt_buffer *buf[FUSE_MAX_ARGS];
-  uint32_t ndim[FUSE_MAX_ARGS];
-  uint32_t shape[FUSE_MAX_ARGS][GPU_RT_MAX_DIMS];
-
-  /* The arguments, and the rank of the result. */
-  plan->arrays = 0;
-  plan->ndim = 0;
+  gpu_kernel_fuse_arg args[FUSE_MAX_ARGS];
+  int arrays = 0;
   for (mrb_int i = 0; i < argc; i++) {
     mrb_value v = argv[i];
-    buf[i] = NULL;
-    integer[i] = FALSE;
-    letter[i] = 'f';
+    gpu_kernel_fuse_arg *a = &args[i];
+    gpu_rt_buffer *buf = NULL;
+    memset(a, 0, sizeof(*a));
     if (mrb_integer_p(v)) {
-      kind[i] = 's';
-      integer[i] = TRUE;
-      ival[i] = mrb_integer(v);
-      scalar[i] = (float)ival[i];
+      a->kind = GPU_KERNEL_FUSE_INTEGER;
+      a->integer = (long long)mrb_integer(v);
     } else if (mrb_float_p(v)) {
-      kind[i] = 's';
-      scalar[i] = (float)mrb_float(v);
-    } else if (!mrb_obj_is_kind_of(mrb, v, scomplex) && (buf[i] = gpu_rt_buffer_check(mrb, v))) {
-      gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf[i]);
-      kind[i] = 'e';
-      letter[i] = "fbwi"[dtype];
-      if (dtype != GPU_RT_DTYPE_FLOAT32) int_arrays = TRUE;
-      ndim[i] = gpu_rt_buffer_ndim(mrb, buf[i]);
-      gpu_rt_buffer_shape(mrb, buf[i], shape[i]);
-      if (ndim[i] > plan->ndim) plan->ndim = ndim[i];
-      plan->arrays++;
+      a->kind = GPU_KERNEL_FUSE_FLOAT;
+      a->number = (float)mrb_float(v);
+    } else if (!mrb_obj_is_kind_of(mrb, v, scomplex) && (buf = gpu_rt_buffer_check(mrb, v))) {
+      a->kind = GPU_KERNEL_FUSE_ARRAY;
+      a->dtype = (int)gpu_rt_buffer_dtype(mrb, buf);
+      a->ndim = gpu_rt_buffer_ndim(mrb, buf);
+      gpu_rt_buffer_shape(mrb, buf, a->shape);
+      a->count = gpu_rt_buffer_count(mrb, buf);
+      plan->bufs[arrays++] = buf;
     } else {
       mrb_raisef(mrb, E_TYPE_ERROR,
         "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, "
@@ -521,113 +599,7 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
         mrb_obj_classname(mrb, v), i + 1);
     }
   }
-  if (plan->arrays == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR,
-      "GPU.fuse needs at least one array among its arguments: "
-      "the result has the arrays' shape, and numbers alone have none");
-  }
-
-  /* NumPy's rule: line the shapes up at the innermost dimension. In each
-   * dimension the extents must be equal, or 1, which stretches. */
-  uint32_t rank = plan->ndim;
-  mrb_bool fits = TRUE;
-  for (uint32_t d = 0; d < rank; d++) plan->shape[d] = 1;
-  for (uint32_t d = rank; d < GPU_RT_MAX_DIMS; d++) plan->shape[d] = 0;
-  for (mrb_int i = 0; i < argc && fits; i++) {
-    if (kind[i] == 's') continue;
-    for (uint32_t j = 0; j < ndim[i]; j++) {
-      uint32_t d = rank - ndim[i] + j;
-      uint32_t have = plan->shape[d], want = shape[i][j];
-      if (want == have || want == 1) continue;
-      if (have != 1) { fits = FALSE; break; }
-      plan->shape[d] = want;
-    }
-  }
-  if (!fits) {
-    mrb_value msg = mrb_str_new_lit(mrb, "GPU.fuse: shapes ");
-    int listed = 0;
-    for (mrb_int i = 0; i < argc; i++) {
-      if (kind[i] == 's') continue;
-      if (listed++) mrb_str_cat_cstr(mrb, msg, listed == plan->arrays ? " and " : ", ");
-      cat_shape(mrb, msg, shape[i], ndim[i]);
-    }
-    mrb_str_cat_lit(mrb, msg, " do not broadcast: in each dimension, counted from the "
-                              "innermost, the extents must be equal or 1");
-    mrb_exc_raise(mrb, mrb_exc_new_str(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE), msg));
-  }
-
-  /* Checked at each step: two inputs that fit in memory can broadcast to a
-   * result that does not fit in a size_t. */
-  plan->count = 1;
-  for (uint32_t d = 0; d < rank; d++) {
-    plan->count *= plan->shape[d];
-    if (plan->count > UINT32_MAX) {
-      mrb_raise(mrb, E_ARGUMENT_ERROR, "GPU.fuse: the result has more than 2**32 - 1 elements");
-    }
-  }
-
-  /* An array with as many elements as the result is not stretched anywhere,
-   * so its elements are in the result's order. */
-  mrb_bool coords = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@coords")));
-  int a = 0;
-  for (mrb_int i = 0; i < argc; i++) {
-    if (kind[i] == 's') continue;
-    plan->bufs[a++] = buf[i];
-    if (gpu_rt_buffer_count(mrb, buf[i]) != plan->count) { kind[i] = 'b'; coords = TRUE; }
-  }
-
-  /* An Integer is an int in the shader, whatever the arrays are: there it is
-   * a number without a dtype, like an Integer written in the block. */
-  mrb_bool typed = int_arrays;
-  for (mrb_int i = 0; i < argc; i++) {
-    if (kind[i] != 's' || !integer[i]) continue;
-    if (ival[i] < INT32_MIN || ival[i] > INT32_MAX) {
-      mrb_raisef(mrb, E_RANGE_ERROR,
-        "GPU.fuse: argument %i, %i, does not fit in the 32 bits a kernel computes integers in; "
-        "pass it as a Float",
-        i + 1, ival[i]);
-    }
-    letter[i] = 'i';
-    typed = TRUE;
-  }
-
-  int len = snprintf(plan->sig, sizeof(plan->sig), "%u:", coords ? (unsigned)rank : 0u);
-  memcpy(plan->sig + len, kind, (size_t)argc);
-  len += (int)argc;
-  if (typed) {
-    plan->sig[len++] = ':';
-    memcpy(plan->sig + len, letter, (size_t)argc);
-    len += (int)argc;
-  }
-  plan->sig[len] = '\0';
-
-  int w = 0;
-  plan->words[w++] = (uint32_t)plan->count;
-  if (coords) {
-    for (uint32_t d = 1; d < rank; d++) plan->words[w++] = plan->shape[d];
-    for (mrb_int i = 0; i < argc; i++) {
-      if (kind[i] != 'b') continue;
-      uint32_t lead = rank - ndim[i];
-      for (uint32_t d = 0; d < rank; d++) {
-        uint32_t stride = 0;
-        if (d >= lead && shape[i][d - lead] != 1) {
-          stride = 1;
-          for (uint32_t j = d - lead + 1; j < ndim[i]; j++) stride *= shape[i][j];
-        }
-        plan->words[w++] = stride;
-      }
-    }
-  }
-  for (mrb_int i = 0; i < argc; i++) {
-    if (kind[i] != 's') continue;
-    if (letter[i] == 'i') {
-      int32_t bits = (int32_t)ival[i];
-      memcpy(&plan->words[w++], &bits, sizeof(bits));
-    } else {
-      memcpy(&plan->words[w++], &scalar[i], sizeof(float));
-    }
-  }
-  plan->nwords = w;
+  fuse_make(mrb, self, args, argc, &plan->plan);
 }
 
 /* fused.signature(*args) -> String, e.g. "2:bb". Which kernel a call with
@@ -638,6 +610,73 @@ static mrb_value fused_signature(mrb_state *mrb, mrb_value self) {
   mrb_get_args(mrb, "*", &argv, &argc);
   FusePlan plan;
   fuse_plan(mrb, self, argv, argc, &plan);
+  return mrb_str_new_cstr(mrb, plan.plan.sig);
+}
+
+/* fused.signature_for(*descriptions) -> String. The signature of a call whose
+ * arguments are described instead of given: a number stands for itself, and
+ * an array is [dtype, shape], with the dtype as its letter in a signature
+ * ("f", "b", "w" or "i" for float32, uint8, uint16 and int32):
+ *
+ *     low.signature_for(["f", [1, 256]], ["f", [256, 1]])   # => "2:bb"
+ *
+ * This is #signature's rule, by the same code, for the build step: it reads
+ * shapes in the program's source and has no arrays and no device. */
+static mrb_value fused_signature_for(mrb_state *mrb, mrb_value self) {
+  const mrb_value *argv;
+  mrb_int argc;
+  mrb_get_args(mrb, "*", &argv, &argc);
+  fuse_check_arity(mrb, self, argc);
+
+  gpu_kernel_fuse_arg args[FUSE_MAX_ARGS];
+  for (mrb_int i = 0; i < argc; i++) {
+    mrb_value v = argv[i];
+    gpu_kernel_fuse_arg *a = &args[i];
+    memset(a, 0, sizeof(*a));
+    if (mrb_integer_p(v)) {
+      a->kind = GPU_KERNEL_FUSE_INTEGER;
+      a->integer = (long long)mrb_integer(v);
+      continue;
+    }
+    if (mrb_float_p(v)) {
+      a->kind = GPU_KERNEL_FUSE_FLOAT;
+      a->number = (float)mrb_float(v);
+      continue;
+    }
+    mrb_value letter = mrb_nil_value(), shape = mrb_nil_value();
+    if (mrb_array_p(v) && RARRAY_LEN(v) == 2) {
+      letter = RARRAY_PTR(v)[0];
+      shape = RARRAY_PTR(v)[1];
+    }
+    const char *at = NULL;
+    if (mrb_string_p(letter) && RSTRING_LEN(letter) == 1) {
+      at = memchr("fbwi", RSTRING_PTR(letter)[0], 4);
+    }
+    if (!at || !mrb_array_p(shape) || RARRAY_LEN(shape) < 1 ||
+        RARRAY_LEN(shape) > GPU_KERNEL_FUSE_MAX_DIMS) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+        "signature_for takes a number, or [dtype, shape] for an array "
+        "(\"f\", \"b\", \"w\" or \"i\", and 1 to %d extents), got %!v as argument %i",
+        GPU_KERNEL_FUSE_MAX_DIMS, v, i + 1);
+    }
+    a->kind = GPU_KERNEL_FUSE_ARRAY;
+    a->dtype = (int)(at - "fbwi");
+    a->ndim = (uint32_t)RARRAY_LEN(shape);
+    a->count = 1;
+    for (uint32_t d = 0; d < a->ndim; d++) {
+      mrb_value extent = RARRAY_PTR(shape)[d];
+      if (!mrb_integer_p(extent) || mrb_integer(extent) < 0 ||
+          (uint64_t)mrb_integer(extent) > UINT32_MAX ||
+          (uint64_t)a->count * (uint64_t)mrb_integer(extent) > UINT32_MAX) {
+        mrb_raisef(mrb, E_ARGUMENT_ERROR,
+          "signature_for: argument %i is not the shape of an array: %!v", i + 1, shape);
+      }
+      a->shape[d] = (uint32_t)mrb_integer(extent);
+      a->count *= a->shape[d];
+    }
+  }
+  gpu_kernel_fuse_plan plan;
+  fuse_make(mrb, self, args, argc, &plan);
   return mrb_str_new_cstr(mrb, plan.sig);
 }
 
@@ -651,23 +690,25 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
 
   /* Everything the call needs from the arguments is in the plan from here.
    * The arrays stay alive as the caller's arguments. */
-  FusePlan plan;
-  fuse_plan(mrb, self, argv, argc, &plan);
+  FusePlan call;
+  fuse_plan(mrb, self, argv, argc, &call);
+  const gpu_kernel_fuse_plan *plan = &call.plan;
+  int arrays = plan->arrays;
 
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
   gpu_rt_limits limits;
   gpu_rt_context_limits(mrb, ctx, &limits);
-  if ((uint32_t)plan.arrays + 1 > limits.max_storage_buffers) {
+  if ((uint32_t)arrays + 1 > limits.max_storage_buffers) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR,
       "GPU.fuse: %d arrays and the result are %d storage buffers, "
       "and this device binds %d in one shader",
-      plan.arrays, plan.arrays + 1, (int)limits.max_storage_buffers);
+      arrays, arrays + 1, (int)limits.max_storage_buffers);
   }
-  if ((uint32_t)plan.nwords * sizeof(uint32_t) > limits.max_push_constant_size) {
+  if ((uint32_t)plan->nwords * sizeof(uint32_t) > limits.max_push_constant_size) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR,
       "GPU.fuse: this call needs %d bytes of push constants (shapes, strides and scalars), "
       "and this device has %d; pass fewer scalars or broadcast fewer arrays",
-      plan.nwords * (int)sizeof(uint32_t), (int)limits.max_push_constant_size);
+      plan->nwords * (int)sizeof(uint32_t), (int)limits.max_push_constant_size);
   }
 
   /* The kernel for this signature: compiled by the Ruby side the first time,
@@ -676,22 +717,22 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   if (!mrb_hash_p(kernels)) {
     mrb_raise(mrb, E_TYPE_ERROR, "a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new");
   }
-  mrb_value sig = mrb_str_new_cstr(mrb, plan.sig);
+  mrb_value sig = mrb_str_new_cstr(mrb, plan->sig);
   mrb_value kernel = mrb_hash_get(mrb, kernels, sig);
   if (mrb_nil_p(kernel)) {
     kernel = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "specialize"), 1, &sig);
   }
   GpuKernel *k = (GpuKernel *)DATA_GET_PTR(mrb, kernel, &gpu_kernel_type, GpuKernel);
-  if (!k->fused || k->inputs != plan.arrays || k->words != plan.nwords) {
+  if (!k->fused || k->inputs != arrays || k->words != plan->nwords) {
     mrb_raisef(mrb, E_RUNTIME_ERROR,
       "GPU.fuse: the kernel for %s does not fit the call (%d arrays, %d words)",
-      plan.sig, plan.arrays, plan.nwords);
+      plan->sig, arrays, plan->nwords);
   }
 
   gpu_rt_buffer_desc out_desc = {
-    .usage = GPU_RT_BUFFER_STORAGE, .dtype = k->out_dtype, .ndim = plan.ndim,
+    .usage = GPU_RT_BUFFER_STORAGE, .dtype = k->out_dtype, .ndim = plan->ndim,
   };
-  memcpy(out_desc.shape, plan.shape, sizeof(out_desc.shape));
+  memcpy(out_desc.shape, plan->shape, sizeof(out_desc.shape));
   /* The class is looked up, not kept: mruby-gpu-narray owns it. Looked up
    * before the buffer exists, because the lookup can raise and nothing would
    * free the buffer then. */
@@ -702,13 +743,13 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   mrb_value result = gpu_rt_buffer_wrap(mrb, klass, out);
   uint32_t per = elements_per_thread(k->out_dtype);
 
-  plan.bufs[plan.arrays] = out;
+  call.bufs[arrays] = out;
   gpu_rt_dispatch_desc dispatch = {
     .pipeline = k->pipeline,
-    .buffers = plan.bufs, .buffer_count = (uint32_t)plan.arrays + 1,
-    .push_constants = plan.words,
-    .push_constant_size = (uint32_t)plan.nwords * sizeof(uint32_t),
-    .groups = { (uint32_t)(((plan.count + per - 1) / per + 255) / 256) },
+    .buffers = call.bufs, .buffer_count = (uint32_t)arrays + 1,
+    .push_constants = plan->words,
+    .push_constant_size = (uint32_t)plan->nwords * sizeof(uint32_t),
+    .groups = { (uint32_t)(((plan->count + per - 1) / per + 255) / 256) },
     .label = "fuse",
   };
   gpu_rt_dispatch(mrb, &dispatch);
@@ -730,6 +771,71 @@ static mrb_value kernel_s_compile_fused(mrb_state *mrb, mrb_value self) {
                         (int)arrays, REDUCE_NONE, (int)words, 1, 0, out_dtype, 0);
 }
 
+/* kernel.precompiled? -> true when the kernel's SPIR-V came from the table of
+ * kernels compiled when the program was built, false when glslangValidator
+ * made it now. */
+static mrb_value kernel_precompiled_p(mrb_state *mrb, mrb_value self) {
+  GpuKernel *k = (GpuKernel *)DATA_GET_PTR(mrb, self, &gpu_kernel_type, GpuKernel);
+  return mrb_bool_value(k->precompiled);
+}
+
+/* GPU::Kernel.precompiled -> how many kernels the table holds. 0 in a program
+ * that was built without one. */
+static mrb_value kernel_s_precompiled(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return mrb_int_value(mrb, (mrb_int)gpu_kernel_aot_table_size);
+}
+
+/* GPU::Kernel.precompiled?(glsl) -> whether the table holds this source. */
+static mrb_value kernel_s_precompiled_p(mrb_state *mrb, mrb_value self) {
+  const char *src;
+  mrb_int src_len;
+  (void)self;
+  mrb_get_args(mrb, "s", &src, &src_len);
+  return mrb_bool_value(gpu_kernel_aot_peek(src, (size_t)src_len, NULL) != NULL);
+}
+
+/* GPU::Kernel.aot_hits and .aot_misses -> kernels made from the table, and
+ * kernels that glslangValidator was asked for, since the program started. A
+ * kernel that is kept and used again is counted once. */
+static mrb_value kernel_s_aot_hits(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return mrb_int_value(mrb, (mrb_int)gpu_kernel_aot_hits());
+}
+
+static mrb_value kernel_s_aot_misses(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return mrb_int_value(mrb, (mrb_int)gpu_kernel_aot_misses());
+}
+
+/* GPU::Kernel.aot_mode -> :auto, :warn, :strict or :off: what happens to a
+ * kernel that is not in the table. It starts as the environment variable
+ * GPU_KERNEL_AOT says, and as :auto without it.
+ *
+ *   :auto    it is compiled now, by glslangValidator
+ *   :warn    the same, and a line on stderr says so
+ *   :strict  GPU::CompileError: nothing is compiled when the program runs
+ *   :off     the table is not used: every kernel is compiled now */
+static mrb_value kernel_s_aot_mode(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return mrb_symbol_value(mrb_intern_cstr(mrb, gpu_kernel_aot_mode_name(gpu_kernel_aot_get_mode())));
+}
+
+/* GPU::Kernel.aot_mode = :strict */
+static mrb_value kernel_s_set_aot_mode(mrb_state *mrb, mrb_value self) {
+  mrb_value v;
+  gpu_kernel_aot_mode mode;
+  (void)self;
+  mrb_get_args(mrb, "o", &v);
+  mrb_value name = mrb_symbol_p(v) ? mrb_sym_str(mrb, mrb_symbol(v)) : v;
+  if (!mrb_string_p(name) || gpu_kernel_aot_mode_parse(mrb_string_value_cstr(mrb, &name), &mode) != 0) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR,
+      "GPU::Kernel.aot_mode takes :auto, :warn, :strict or :off, got %!v", v);
+  }
+  gpu_kernel_aot_set_mode(mode);
+  return v;
+}
+
 void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   /* Written against version 0.1 of the runtime's C API. */
   gpu_rt_require(mrb, 0, 1);
@@ -743,11 +849,27 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_ARG(3, 3));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
   mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));
+  mrb_define_method(mrb, kernel, "precompiled?", kernel_precompiled_p, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "precompiled", kernel_s_precompiled, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "precompiled?", kernel_s_precompiled_p, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, kernel, "aot_hits", kernel_s_aot_hits, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "aot_misses", kernel_s_aot_misses, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "aot_mode", kernel_s_aot_mode, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "aot_mode=", kernel_s_set_aot_mode, MRB_ARGS_REQ(1));
+
+  /* A setting that names no mode is not obeyed, and not passed over in
+   * silence either: the program would run with the run-time compile where
+   * its author asked for something else. */
+  if (gpu_kernel_aot_bad_setting()) {
+    fprintf(stderr, "mruby-gpu-kernel: GPU_KERNEL_AOT=%s is not auto, warn, strict or off; "
+                    "it is taken as auto\n", gpu_kernel_aot_bad_setting());
+  }
 
   /* The rest of GPU::Fused is in mrblib/gpu_kernel.rb. */
   struct RClass *fused = mrb_define_class_under(mrb, gpu, "Fused", mrb->object_class);
   mrb_define_method(mrb, fused, "call", fused_call, MRB_ARGS_ANY());
   mrb_define_method(mrb, fused, "signature", fused_signature, MRB_ARGS_ANY());
+  mrb_define_method(mrb, fused, "signature_for", fused_signature_for, MRB_ARGS_ANY());
 }
 
 void mrb_mruby_gpu_kernel_gem_final(mrb_state *mrb) {
