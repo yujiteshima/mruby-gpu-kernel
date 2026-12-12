@@ -355,6 +355,89 @@ assert_raise("a fused kernel is not a GPU::Kernel to call -> TypeError", TypeErr
   GPU.fuse { |x| x * 5 }.specialize("0:e").call(a3)
 end
 
+assert_raise_with("GPU.fuse(arity: 17) fails when it is created", ArgumentError, "16") do
+  GPU.fuse(arity: 17) { |*v| v[0] }
+end
+
+# a traced expression belongs to the block that traced it
+diff = GPU.fuse { |x, y| x - y }
+assert_raise_with("another block's expression in GPU.fuse -> ArgumentError", ArgumentError, "another block") do
+  GPU.fuse { |s, a, b| diff.expr * s }
+end
+assert_raise("another block's expression in map -> ArgumentError", ArgumentError) do
+  a3.map { |x| diff.expr + x }
+end
+assert_raise("...also deep inside the block's own expression", ArgumentError) do
+  GPU.fuse { |x| where(x > 0, iterate(x, 2) { |acc, i| acc + diff.expr }, 0) }
+end
+assert_ary("a Ruby method that builds the expression is the way to reuse one", [18.0, 36.0],
+           begin
+             minus = lambda { |p, q| p - q }
+             GPU.fuse { |s, a, b| minus.call(a, b) * s }.call(2.0, GPU::SFloat[10, 20], GPU::SFloat[1, 2]).to_a
+           end)
+
+# Infinity and NaN have no GLSL literal. Only storing them is checked: what
+# arithmetic does with them is the device's (x + Infinity is 0.0 on Metal).
+inf = Float::INFINITY
+nan = 0.0 / 0.0
+assert_true("a captured Float::INFINITY compiles, in map",
+            a3.map { |x| where(x > 4, inf, x) }.to_a == [3.0, inf, inf] &&
+            a3.map { |x| where(x > 4, -inf, x) }.to_a == [3.0, -inf, -inf],
+            GPU.kernel_source { |x| where(x > 4, inf, x) })
+assert_true("...and in GPU.fuse", GPU.fuse { |x| where(x > 4, inf, x) }.call(a3).to_a == [3.0, inf, inf])
+assert_true("a captured NaN compiles, in map and in GPU.fuse",
+            begin
+              r = a3.map { |x| where(x > 4, nan, x) }.to_a
+              q = GPU.fuse { |x| where(x > 4, nan, x) }.call(a3).to_a
+              r[0] == 3.0 && r[1].nan? && r[2].nan? && q[0] == 3.0 && q[1].nan? && q[2].nan?
+            end)
+
+# one shape, different dtypes: each array is read as its own dtype, so the
+# values are right and nothing outside the buffers is read. (A kernel that
+# read every input as float32 read a UInt8 of the same shape past its end.)
+f64 = GPU::SFloat.new(64).fill(1)
+b64 = GPU::UInt8.new(64).fill(1)
+w64 = GPU::UInt16.new(64).fill(1)
+assert_true("SFloat map2 UInt8 of one shape { y } is the UInt8's values",
+            begin
+              r = f64.map2(b64) { |x, y| y }
+              r.class == GPU::UInt8 && r.shape == [64] && r.to_a == [1] * 64
+            end)
+assert_true("UInt8 map2 SFloat { x + y } is an SFloat [64] of 2.0",
+            begin
+              r = b64.map2(f64) { |x, y| x + y }
+              r.class == GPU::SFloat && r.shape == [64] && r.to_a == [2.0] * 64
+            end)
+assert_true("SFloat map2 UInt16 { y }",
+            begin
+              r = f64.map2(w64) { |x, y| y }
+              r.class == GPU::UInt16 && r.to_a == [1] * 64
+            end)
+assert_near("SFloat.dot(UInt8) is 64", 64.0, f64.dot(b64))
+assert_near("UInt8.dot(SFloat) is 64", 64.0, b64.dot(f64))
+assert_true("a two-input GPU.kernel compiled for SFloat, called with an Int32",
+            GPU.kernel { |x, y| x + y }.call(f64, GPU::Int32.new(64).fill(1)).to_a == [2.0] * 64)
+assert_true("map over a UInt8, and sum { } over a UInt16",
+            b64.map { |x| x }.to_a == [1] * 64 && w64.sum { |x| x } == 64.0)
+assert_true("65,536 elements, with other arrays around the short one: only its own bytes are read",
+            begin
+              around = []
+              4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+              short = GPU::UInt8.new(65536).fill(7)
+              4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+              r = GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| y }
+              q = GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| x + y }
+              r.class == GPU::UInt8 && r.size == 65536 && r.to_a.uniq == [7] &&
+                q.class == GPU::SFloat && q.to_a.uniq == [7.0]
+            end)
+assert_raise("a kernel compiled from GLSL for float32 refuses a UInt8 -> TypeError", TypeError) do
+  GPU::Kernel.compile(GPU.kernel_source { |x, y| x + y }, 2, 0).call(f64, b64)
+end
+assert_near("dot of two SFloat still works", 64.0, f64.dot(GPU::SFloat.new(64).fill(1)))
+assert_raise("dot needs one shape, as in NumPy: [3] with [1, 3] -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat[1, 2, 3].dot(GPU::SFloat[[1, 2, 3]])
+end
+
 # ---- GPU.fuse in two dimensions ----
 # A two-dimensional array reads back nested, so to_a is flattened here.
 flat = lambda { |na| na.to_a.flatten }

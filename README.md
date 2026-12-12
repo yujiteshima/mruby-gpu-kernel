@@ -338,6 +338,11 @@ a call is the shape arithmetic in C, one lookup, and one recorded dispatch: abou
 on an Apple M6, where tracing a block is about 20 µs and compiling a shader is tens
 of milliseconds, because glslangValidator is a process. Keep the fused object, rather than calling `GPU.fuse` in a loop.
 
+A traced expression belongs to the block that traced it. `#expr` is for looking at:
+using it inside another block raises `ArgumentError`, because its variables are that
+other block's parameters. To share part of an expression, share a Ruby method or lambda
+that builds it.
+
 **Dtypes.** The arrays are `GPU::SFloat`, `GPU::UInt8`, `GPU::UInt16` or `GPU::Int32`,
 in any mix, and the result has the dtype of the block's expression, as in "Dtypes and
 the element's index". An Integer argument is a float among `GPU::SFloat` arrays, and an

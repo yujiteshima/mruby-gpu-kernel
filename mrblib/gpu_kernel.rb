@@ -77,7 +77,11 @@ module GPU
 
     # GLSL reads a bare 2 as an int, which will not implicitly convert in every
     # position, so every literal is emitted as a float.
+    # Infinity and NaN have no literal in GLSL: they are given by their bits.
     def self.literal(f)
+      return "uintBitsToFloat(0x7FC00000u)" if f.nan?
+      return "uintBitsToFloat(0x7F800000u)" if f == Float::INFINITY
+      return "uintBitsToFloat(0xFF800000u)" if f == -Float::INFINITY
       s = f.to_s
       (s.include?(".") || s.include?("e")) ? s : "#{s}.0"
     end
@@ -761,7 +765,9 @@ module GPU
   def self.trace_tree(inputs, &block)
     vars = [Expr.new(:var, ["x"])]
     vars << Expr.new(:var, ["y"]) if inputs == 2
-    Expr.numeric(KernelContext.new.instance_exec(*vars, &block), "a kernel body")
+    tree = Expr.numeric(KernelContext.new.instance_exec(*vars, &block), "a kernel body")
+    check_variables(tree, vars)
+    tree
   end
 
   # dtypes: [GPU::UInt8, GPU::SFloat] -> [1, 0]; nil -> float32 for each input.
@@ -794,6 +800,28 @@ module GPU
       k.instance_variable_set(:@tree, tree)
       k.instance_variable_set(:@dtypes, codes)
       k
+    end
+  end
+
+  # A variable is printed by its name, and the names are the parameters'
+  # positions (x, y, ...). So an expression traced by another block (the
+  # #expr of a GPU.fuse, say) would silently read this block's parameters in
+  # that block's order. Refuse a tree with a variable this trace did not make.
+  def self.check_variables(tree, vars)
+    seen = {}
+    todo = [tree]
+    until todo.empty?
+      e = todo.pop
+      next if seen[e.object_id]
+      seen[e.object_id] = true
+      if e.op == :var
+        next if vars.any? { |v| v.equal?(e) }
+        raise ArgumentError,
+              "the block uses an expression that another block traced (its variable " \
+              "#{e.args[0]} is not a parameter of this block); a traced expression " \
+              "cannot be reused, so write it out again or call a Ruby method that builds it"
+      end
+      e.args.each { |a| todo << a if a.is_a?(Expr) }
     end
   end
 
@@ -857,6 +885,9 @@ module GPU
   # not depend on the shapes themselves or on the numbers, which travel as
   # push constants.
   class Fused
+    # FUSE_MAX_ARGS in src/gpu_kernel.c.
+    MAX_ARGUMENTS = 16
+
     def initialize(tree, arity, coords = false)
       @tree = tree
       @arity = arity
@@ -1012,9 +1043,14 @@ module GPU
             "GPU.fuse needs a block with one or more parameters ({ |x, y| ... }), " \
             "or arity: for a block that takes any number; got #{n.inspect}"
     end
+    if n > Fused::MAX_ARGUMENTS
+      raise ArgumentError,
+            "GPU.fuse takes at most #{Fused::MAX_ARGUMENTS} arguments, got a block with #{n}"
+    end
     vars = (0...n).map { |i| Expr.new(:var, [Fused.var_name(i)]) }
     context = KernelContext.new
     tree = Expr.numeric(context.instance_exec(*vars, &block), "a fused expression")
+    check_variables(tree, vars)
     Fused.new(tree, n, context.reads_shape?)
   end
 

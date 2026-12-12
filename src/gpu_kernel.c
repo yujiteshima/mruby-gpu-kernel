@@ -312,8 +312,21 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     }
   }
 
-  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
+  /* What the shader relies on, whatever was checked above: every input holds
+   * the n elements it reads, as the dtype the kernel reads it as. An array of
+   * one shape and a narrower dtype is shorter in bytes, and reading it as the
+   * wider one would run past its end. */
   uint32_t n = (uint32_t)gpu_rt_buffer_count(mrb, in[0]);
+  for (int i = 0; i < k->inputs; i++) {
+    size_t need = (size_t)n * gpu_rt_dtype_size(mrb, k->in_dtype[i]);
+    if (gpu_rt_buffer_size(mrb, in[i]) < need) {
+      mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
+        "argument %d holds %i bytes and the kernel reads %i",
+        i + 1, (mrb_int)gpu_rt_buffer_size(mrb, in[i]), (mrb_int)need);
+    }
+  }
+
+  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
   uint32_t groups = (n + 255) / 256;
   uint32_t pc[KERNEL_SHAPE_WORDS] = { n };
   if (k->shape) {
@@ -366,8 +379,9 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "min/max of an empty array");
   }
   out_desc.size = (size_t)groups * sizeof(float);
+  struct RClass *scratch = dtype_class(mrb, GPU_RT_DTYPE_FLOAT32);   /* before the buffer: it can raise */
   gpu_rt_buffer *partial = gpu_rt_buffer_create(mrb, ctx, &out_desc);
-  gpu_rt_buffer_wrap(mrb, dtype_class(mrb, GPU_RT_DTYPE_FLOAT32), partial);   /* GC-owned scratch */
+  gpu_rt_buffer_wrap(mrb, scratch, partial);   /* GC-owned scratch */
   bufs[k->inputs] = partial;
   gpu_rt_dispatch(mrb, &dispatch);
 
@@ -667,11 +681,14 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
     .usage = GPU_RT_BUFFER_STORAGE, .dtype = k->out_dtype, .ndim = plan.ndim,
   };
   memcpy(out_desc.shape, plan.shape, sizeof(out_desc.shape));
+  /* The class is looked up, not kept: mruby-gpu-narray owns it. Looked up
+   * before the buffer exists, because the lookup can raise and nothing would
+   * free the buffer then. */
+  struct RClass *klass = dtype_class(mrb, k->out_dtype);
   gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
   /* Wrapped before dispatching: a failed dispatch raises, and the GC can only
-   * free what it owns. The class is looked up, not kept: mruby-gpu-narray
-   * owns it. */
-  mrb_value result = gpu_rt_buffer_wrap(mrb, dtype_class(mrb, k->out_dtype), out);
+   * free what it owns. */
+  mrb_value result = gpu_rt_buffer_wrap(mrb, klass, out);
   uint32_t per = elements_per_thread(k->out_dtype);
 
   plan.bufs[plan.arrays] = out;
