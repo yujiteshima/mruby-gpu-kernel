@@ -111,7 +111,7 @@ assert_true("a kernel is reusable",
 tree = GPU::Expr.wrap(
   GPU::KernelContext.new.instance_exec(GPU::Expr.new(:var, ["x"])) { |x| x * 2 + 1 }
 )
-assert_true("tracing builds an expression tree", tree.inspect == "(+ (* x 2.0) 1.0)",
+assert_true("tracing builds an expression tree", tree.inspect == "(+ (* x 2) 1)",
             tree.inspect)
 
 # ---- errors ----
@@ -215,7 +215,7 @@ assert_true("...and leaves no loop in the shader",
 assert_true("tracing shows the loop node",
             GPU::KernelContext.new.instance_exec(GPU::Expr.new(:var, ["x"])) { |x|
               iterate(x, 2) { |acc, i| acc + 1 }
-            }.inspect == "(iterate x 2 (+ acc 1.0))")
+            }.inspect == "(iterate x 2 (+ acc 1))")
 
 # ---- control-flow errors are Ruby errors, not glslang's ----
 assert_raise("a condition in arithmetic -> TypeError", TypeError) do
@@ -273,11 +273,14 @@ assert_ary("a scalar argument", [10.0, 20.0, 22.0], axpy.call(2, a3, b3).to_a)
 assert_ary("a Float scalar argument", [5.5, 11.0, 14.5], axpy.call(0.5, a3, b3).to_a)
 assert_ary("two scalar arguments", [7.0, 13.0, 11.0], axpy.call(2, a3, 1).to_a)
 assert_true("a scalar's value is a push constant: one shader for every value",
-            axpy.glsl(2, a3, b3) == axpy.glsl(-7.5, a3, b3) &&
-            axpy.glsl(2, a3, b3).include?("float x = pc.s0;"), axpy.glsl(2, a3, b3))
+            axpy.glsl(0.5, a3, b3) == axpy.glsl(-7.5, a3, b3) &&
+            axpy.glsl(0.5, a3, b3).include?("float x = pc.s0;") &&
+            axpy.glsl(2, a3, b3) == axpy.glsl(-7, a3, b3) &&
+            axpy.glsl(2, a3, b3).include?("int x = pc.s0;"), axpy.glsl(2, a3, b3))
 assert_true("a scalar and an array in the same place are two kernels of one fused object",
-            axpy.signature(2, a3, b3) == "0:see" && axpy.signature(a3, a3, b3) == "0:eee" &&
-            axpy.signatures.sort == ["0:see", "0:ses"], axpy.signatures.inspect)
+            axpy.signature(0.5, a3, b3) == "0:see" && axpy.signature(a3, a3, b3) == "0:eee" &&
+            axpy.signature(2, a3, b3) == "0:see:iff" &&
+            axpy.signatures.sort == ["0:see", "0:see:iff", "0:ses:ifi"], axpy.signatures.inspect)
 cutoff = 4.5
 above = GPU.fuse { |x| where(x > cutoff, 1, 0) }
 cutoff = 100
@@ -392,40 +395,61 @@ assert_true("a captured NaN compiles, in map and in GPU.fuse",
               r[0] == 3.0 && r[1].nan? && r[2].nan? && q[0] == 3.0 && q[1].nan? && q[2].nan?
             end)
 
-# one shape, different dtypes: the shader reads float32, so the shorter buffer
-# must never be read past its end
+# one shape, different dtypes: each array is read as its own dtype, so the
+# values are right and nothing outside the buffers is read. (A kernel that
+# read every input as float32 read a UInt8 of the same shape past its end.)
 f64 = GPU::SFloat.new(64).fill(1)
-assert_raise_with("SFloat map2 UInt8 of one shape -> TypeError", TypeError, "GPU::UInt8", "argument 2") do
-  f64.map2(GPU::UInt8.new(64).fill(1)) { |x, y| y }
+b64 = GPU::UInt8.new(64).fill(1)
+w64 = GPU::UInt16.new(64).fill(1)
+assert_true("SFloat map2 UInt8 of one shape { y } is the UInt8's values",
+            begin
+              r = f64.map2(b64) { |x, y| y }
+              r.class == GPU::UInt8 && r.shape == [64] && r.to_a == [1] * 64
+            end)
+assert_true("UInt8 map2 SFloat { x + y } is an SFloat [64] of 2.0",
+            begin
+              r = b64.map2(f64) { |x, y| x + y }
+              r.class == GPU::SFloat && r.shape == [64] && r.to_a == [2.0] * 64
+            end)
+assert_true("SFloat map2 UInt16 { y }",
+            begin
+              r = f64.map2(w64) { |x, y| y }
+              r.class == GPU::UInt16 && r.to_a == [1] * 64
+            end)
+assert_near("SFloat.dot(UInt8) is 64", 64.0, f64.dot(b64))
+assert_near("UInt8.dot(SFloat) is 64", 64.0, b64.dot(f64))
+assert_true("a two-input GPU.kernel compiled for SFloat, called with an Int32",
+            GPU.kernel { |x, y| x + y }.call(f64, GPU::Int32.new(64).fill(1)).to_a == [2.0] * 64)
+assert_true("map over a UInt8, and sum { } over a UInt16",
+            b64.map { |x| x }.to_a == [1] * 64 && w64.sum { |x| x } == 64.0)
+assert_true("65,536 elements, with other arrays around the short one: only its own bytes are read",
+            begin
+              around = []
+              4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+              short = GPU::UInt8.new(65536).fill(7)
+              4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+              r = GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| y }
+              q = GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| x + y }
+              r.class == GPU::UInt8 && r.size == 65536 && r.to_a.uniq == [7] &&
+                q.class == GPU::SFloat && q.to_a.uniq == [7.0]
+            end)
+assert_raise("a kernel compiled from GLSL for float32 refuses a UInt8 -> TypeError", TypeError) do
+  GPU::Kernel.compile(GPU.kernel_source { |x, y| x + y }, 2, 0).call(f64, b64)
 end
-assert_raise("UInt8 map2 SFloat -> TypeError", TypeError) do
-  GPU::UInt8.new(64).fill(1).map2(f64) { |x, y| x + y }
-end
-assert_raise("SFloat map2 UInt16 -> TypeError", TypeError) do
-  f64.map2(GPU::UInt16.new(64).fill(1)) { |x, y| y }
-end
-assert_raise("SFloat.dot(UInt8) -> TypeError", TypeError) { f64.dot(GPU::UInt8.new(64).fill(1)) }
-assert_raise("UInt8.dot(SFloat) -> TypeError", TypeError) { GPU::UInt8.new(64).fill(1).dot(f64) }
-assert_raise("a two-input GPU.kernel with an Int32 -> TypeError", TypeError) do
-  GPU.kernel { |x, y| x + y }.call(f64, GPU::Int32.new(64).fill(1))
-end
-assert_raise("map over a UInt8 -> TypeError", TypeError) { GPU::UInt8.new(64).fill(1).map { |x| x } }
-assert_raise("sum { } over a UInt16 -> TypeError", TypeError) { GPU::UInt16.new(64).fill(1).sum { |x| x } }
-assert_raise("65,536 elements, with other arrays around the short one -> TypeError", TypeError) do
-  around = []
-  4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
-  short = GPU::UInt8.new(65536).fill(0)
-  4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
-  GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| y }
-end
-# Before this, these ran and returned garbage: a kernel counted elements as
+# On main these ran and returned garbage: a kernel counted elements as
 # bytes / 4 and wrote a one-dimensional float32 result into the input's class.
-assert_raise("Int32.dot(Int32) -> TypeError", TypeError) { GPU::Int32[1, 2, 3].dot(GPU::Int32[1, 2, 3]) }
-assert_raise("sum { } over a UInt8 -> TypeError", TypeError) { GPU::UInt8[1, 2, 3, 4].sum { |x| x } }
-assert_raise("map over an Int32 -> TypeError", TypeError) { GPU::Int32[1, 2, 3, 4].map { |x| x * 2 } }
-assert_raise("map over a UInt8 of 8 elements -> TypeError", TypeError) do
-  GPU::UInt8[1, 2, 3, 4, 5, 6, 7, 8].map { |x| x + 1 }
-end
+assert_near("Int32.dot(Int32) is 14", 14.0, GPU::Int32[1, 2, 3].dot(GPU::Int32[1, 2, 3]))
+assert_near("sum { } over a UInt8 is 10", 10.0, GPU::UInt8[1, 2, 3, 4].sum { |x| x })
+assert_true("map over an Int32 is an Int32 of the values",
+            begin
+              r = GPU::Int32[1, 2, 3, 4].map { |x| x * 2 }
+              r.class == GPU::Int32 && r.shape == [4] && r.to_a == [2, 4, 6, 8]
+            end)
+assert_true("map over a UInt8 of 8 elements keeps its 8 elements",
+            begin
+              r = GPU::UInt8[1, 2, 3, 4, 5, 6, 7, 8].map { |x| x + 1 }
+              r.class == GPU::UInt8 && r.shape == [8] && r.to_a == [2, 3, 4, 5, 6, 7, 8, 9]
+            end)
 assert_raise_with("map2 of [1, 3] with [3, 1] -> GPU::ShapeError: broadcasting is GPU.fuse's",
                   GPU::ShapeError, "[1, 3]", "[3, 1]") do
   GPU::SFloat[[1, 2, 3]].map2(GPU::SFloat[[1], [2], [3]]) { |x, y| x + y }
@@ -440,15 +464,15 @@ end
 flat = lambda { |na| na.to_a.flatten }
 rows = 5
 cols = 7
-col = GPU::SFloat.new(rows).seq.reshape(rows, 1)        # [N, 1]
-row = GPU::SFloat.new(cols).seq.reshape(1, cols)        # [1, M]
+tall = GPU::SFloat.new(rows).seq.reshape(rows, 1)        # [N, 1]
+wide = GPU::SFloat.new(cols).seq.reshape(1, cols)        # [1, M]
 grid = GPU::SFloat.new(rows * cols).seq.reshape(rows, cols)
 plus = GPU.fuse { |x, y| x * 100 + y }
 
-r = plus.call(col, row)
+r = plus.call(tall, wide)
 assert_true("[N, 1] with [1, M] -> [N, M]", r.shape == [rows, cols], r.shape.inspect)
 assert_ary("...with every pair", (0...rows * cols).map { |i| (i / cols) * 100.0 + i % cols }, flat.call(r))
-r = plus.call(row, col)
+r = plus.call(wide, tall)
 assert_true("[1, M] with [N, 1] -> [N, M]", r.shape == [rows, cols], r.shape.inspect)
 assert_ary("...with every pair", (0...rows * cols).map { |i| (i % cols) * 100.0 + i / cols }, flat.call(r))
 r = plus.call(grid, GPU::SFloat.new(cols).seq)
@@ -456,7 +480,7 @@ assert_true("[N, M] with [M] -> [N, M]", r.shape == [rows, cols], r.shape.inspec
 assert_ary("...the row repeats", (0...rows * cols).map { |i| i * 100.0 + i % cols }, flat.call(r))
 r = plus.call(GPU::SFloat.new(cols).seq, grid)
 assert_ary("[M] with [N, M]", (0...rows * cols).map { |i| (i % cols) * 100.0 + i }, flat.call(r))
-r = plus.call(grid, col)
+r = plus.call(grid, tall)
 assert_ary("[N, M] with [N, 1]", (0...rows * cols).map { |i| i * 100.0 + i / cols }, flat.call(r))
 r = plus.call(grid, 0.5)
 assert_true("[N, M] with a scalar keeps the shape", r.shape == [rows, cols], r.shape.inspect)
@@ -465,9 +489,9 @@ r = plus.call(grid, grid)
 assert_true("[N, M] with [N, M]", r.shape == [rows, cols] && plus.signature(grid, grid) == "0:ee")
 r = plus.call(GPU::SFloat.new(cols).seq, GPU::SFloat.new(cols).seq.reshape(1, cols))
 assert_true("[M] with [1, M] -> [1, M], and nothing is stretched",
-            r.shape == [1, cols] && plus.signature(row, GPU::SFloat.new(cols).seq) == "0:ee",
+            r.shape == [1, cols] && plus.signature(wide, GPU::SFloat.new(cols).seq) == "0:ee",
             r.shape.inspect)
-r = GPU.fuse { |x, y, z| x + y * 10 + z * 100 }.call(grid, col, row)
+r = GPU.fuse { |x, y, z| x + y * 10 + z * 100 }.call(grid, tall, wide)
 assert_ary("three shapes in one call",
            (0...rows * cols).map { |i| i + (i / cols) * 10.0 + (i % cols) * 100.0 }, flat.call(r))
 cube = GPU::SFloat.new(2 * 3 * 4).seq.reshape(2, 3, 4)
@@ -475,15 +499,15 @@ r = plus.call(cube, GPU::SFloat.new(3).seq.reshape(3, 1))
 assert_true("[2, 3, 4] with [3, 1] -> [2, 3, 4]", r.shape == [2, 3, 4], r.shape.inspect)
 assert_ary("...the middle axis", (0...24).map { |i| i * 100.0 + (i / 4) % 3 }, flat.call(r))
 assert_true("one shader for [N, 1] with [1, M], whatever N and M are",
-            plus.signature(col, row) == "2:bb" &&
-            plus.glsl(col, row) == plus.glsl(GPU::SFloat.new(300).seq.reshape(300, 1),
+            plus.signature(tall, wide) == "2:bb" &&
+            plus.glsl(tall, wide) == plus.glsl(GPU::SFloat.new(300).seq.reshape(300, 1),
                                              GPU::SFloat.new(2).seq.reshape(1, 2)))
 assert_true("broadcasting is still one dispatch",
-            dispatches { plus.call(col, row).to_a } == ["fuse"])
+            dispatches { plus.call(tall, wide).to_a } == ["fuse"])
 assert_raise_with("[N, M] with [N] -> GPU::ShapeError with the shapes",
                   GPU::ShapeError, "[5, 7]", "[5]") { plus.call(grid, GPU::SFloat.new(rows).seq) }
 assert_raise_with("[N, 1] with [M, K] -> GPU::ShapeError", GPU::ShapeError, "[5, 1]", "[7, 5]") do
-  plus.call(col, GPU::SFloat.new(rows * cols).seq.reshape(cols, rows))
+  plus.call(tall, GPU::SFloat.new(rows * cols).seq.reshape(cols, rows))
 end
 assert_raise_with("map2 compares shapes, not sizes: [5, 7] with [7, 5] -> GPU::ShapeError",
                   GPU::ShapeError, "[5, 7]", "[7, 5]") do
@@ -512,6 +536,367 @@ host = []
 freq.each { |v| freq.each { |u| host << (u * u + v * v < 0.01 ? 1.0 : 0.0) } }
 assert_ary("the mask agrees with the host, element by element", host, flat.call(mask), 0.0)
 assert_near("the mask passes 2053 of 65536 frequencies", host.inject(0.0) { |s, v| s + v }, mask.sum)
+
+# ---- integer dtypes: the result has the dtype of the block's expression ----
+def assert_array(label, klass, expected, actual)
+  if actual.class != klass
+    ng(label, "expected a #{klass}, got #{actual.class}")
+  elsif actual.to_a != expected
+    ng(label, "expected #{expected.inspect}, got #{actual.to_a.inspect}")
+  else
+    ok(label)
+  end
+end
+
+u8 = GPU::UInt8[250, 10, 3, 200, 7]
+u16 = GPU::UInt16[65535, 1, 2, 3, 1000]
+i32 = GPU::Int32[-7, 7, 100000, 0, -1]
+f32 = GPU::SFloat[0.5, 2, 3, 4, 5]
+
+assert_array("UInt8 map { x + 10 } is a UInt8, and wraps around", GPU::UInt8,
+             [4, 20, 13, 210, 17], u8.map { |x| x + 10 })
+assert_array("UInt16 map { x + 1 } wraps at 65536", GPU::UInt16,
+             [0, 2, 3, 4, 1001], u16.map { |x| x + 1 })
+assert_array("Int32 map { x * 3 - 1 }", GPU::Int32,
+             [-22, 20, 299999, -1, -4], i32.map { |x| x * 3 - 1 })
+assert_array("integer / rounds toward negative infinity, as Integer#/ does", GPU::Int32,
+             [-4, 3, 50000, 0, -1], i32.map { |x| x / 2 })
+assert_array("integer / 0 is 0", GPU::Int32, [0, 0, 0, 0, 0], i32.map { |x| x / (x - x) })
+assert_array("-x and abs stay integers", GPU::Int32, [14, 0, 0, 0, 2], i32.map { |x| abs(x) + (-x) })
+assert_array("min, max and clamp stay integers", GPU::UInt8,
+             [100, 20, 20, 100, 20], u8.map { |x| clamp(max(min(x, 200), 5), 20, 100) })
+assert_array("an integer array with a Float is an SFloat", GPU::SFloat,
+             [125.0, 5.0, 1.5, 100.0, 3.5], u8.map { |x| x * 0.5 })
+assert_array("sqrt of an integer is a float", GPU::SFloat, [0.0, 1.0, 2.0], GPU::Int32[0, 1, 4].map { |x| sqrt(x) })
+assert_array("a threshold of a UInt8 image is a UInt8", GPU::UInt8,
+             [255, 0, 0, 255, 0], u8.map { |x| where(x > 100, 255, 0) })
+assert_array("a block of numbers alone has the array's dtype", GPU::UInt8, [7, 7, 7, 7, 7], u8.map { 7 })
+assert_array("...and Integer / Integer is then an integer division", GPU::UInt8,
+             [3, 3, 3, 3, 3], u8.map { |x| where(x > 0, 7, 0) / 2 })
+assert_array("...where over floats it is a float division, as before", GPU::SFloat,
+             [3.5, 3.5, 3.5, 3.5, 3.5], f32.map { |x| where(x > 0, 7, 0) / 2 })
+assert_array("intermediate values have 32 bits: only the store wraps", GPU::UInt8,
+             [130, 10, 6, 105, 8], u8.map { |x| (x + 10) / 2 })
+assert_array("uint8() wraps in the middle", GPU::UInt8, [2, 10, 6, 105, 8], u8.map { |x| uint8(x + 10) / 2 })
+assert_array("uint8() of a float truncates and saturates; NaN is 0", GPU::UInt8,
+             [0, 255, 12, 0], GPU::SFloat[-5.5, 300.7, 12.9, 0.0 / 0.0].map { |x| uint8(x) })
+assert_array("uint16() and int32() of a float", GPU::UInt16, [0, 65535, 12], GPU::SFloat[-5.5, 70000, 12.9].map { |x| uint16(x) })
+assert_array("int32() saturates", GPU::Int32, [-2147483648, 2147483647, -12],
+             GPU::SFloat[-1e20, 1e20, -12.9].map { |x| int32(x) })
+assert_array("float() of an integer", GPU::SFloat, [125.0, 5.0, 1.5, 100.0, 3.5], u8.map { |x| float(x) / 2 })
+assert_array("int32() widens a UInt8", GPU::Int32, [1000, 40, 12, 800, 28], u8.map { |x| int32(x) * 4 })
+assert_array("iterate over integers", GPU::Int32, [-52, 60, 800004, 4, -4],
+             i32.map { |x| iterate(x, 3) { |acc, i| acc * 2 + i } })
+assert_array("a UInt8 result that is not a multiple of four elements, over several workgroups",
+             GPU::UInt8, (0...1027).map { |i| (i * 3) % 256 }, GPU::UInt8.new(1027).seq.map { |x| x * 3 })
+assert_array("a UInt16 result with an odd count", GPU::UInt16,
+             (0...1027).map { |i| i * 100 % 65536 }, GPU::UInt16.new(1027).seq.map { |x| x * 100 })
+
+# two inputs: mruby-gpu-narray's promotion
+assert_array("UInt8 with UInt16 is a UInt16", GPU::UInt16, [249, 11, 5, 203, 1007], u8.map2(u16) { |x, y| x + y })
+assert_array("UInt16 with Int32 is an Int32", GPU::Int32, [65528, 8, 100002, 3, 999], u16.map2(i32) { |x, y| x + y })
+assert_array("UInt8 with SFloat is an SFloat", GPU::SFloat, [125.0, 20.0, 9.0, 800.0, 35.0], u8.map2(f32) { |x, y| x * y })
+assert_array("SFloat with Int32 is an SFloat", GPU::SFloat, [-3.5, 14.0, 300000.0, 0.0, -5.0], f32.map2(i32) { |x, y| x * y })
+assert_array("the condition's dtype does not count: where(float > .., uint8, uint8)", GPU::UInt8,
+             [0, 10, 3, 200, 7], f32.map2(u8) { |x, y| where(x > 1, y, 0) })
+assert_true("a UInt8 is read from packed words, and a threshold is written as one",
+            GPU.kernel_source(dtypes: GPU::UInt8) { |x| where(x > 100, 255, 0) }
+              .include?("int x = int((a[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xffu);") &&
+            GPU.kernel_source(dtypes: GPU::UInt8) { |x| where(x > 100, 255, 0) }
+              .include?("return ((x > 100) ? 255 : 0);"),
+            GPU.kernel_source(dtypes: GPU::UInt8) { |x| where(x > 100, 255, 0) })
+assert_true("an SFloat kernel is the shader it was before",
+            GPU.kernel_source { |x| where(x > 100, 255, 0) }.include?("b[idx] = ((x > 100.0) ? 255.0 : 0.0);"))
+
+# one kernel object, every dtype
+twice = GPU.kernel { |x| x * 2 }
+assert_array("a kernel compiled for SFloat ...", GPU::SFloat, [1.0, 4.0, 6.0, 8.0, 10.0], twice.call(f32))
+assert_array("... compiles itself again for a UInt8", GPU::UInt8, [244, 20, 6, 144, 14], twice.call(u8))
+assert_array("... and for an Int32", GPU::Int32, [-14, 14, 200000, 0, -2], twice.call(i32))
+assert_true("each variant is compiled once",
+            twice.variant(1).equal?(twice.variant(1)) && twice.variant(1).dtypes == [1] && twice.dtypes == [0])
+assert_array("GPU.kernel(dtypes:) compiles for that dtype at once", GPU::UInt16,
+             [65534, 0, 1, 2, 999], GPU.kernel(dtypes: GPU::UInt16) { |x| x - 1 }.call(u16))
+assert_true("GPU.kernel(dtypes: [a, b]) for two inputs",
+            GPU.kernel(dtypes: [GPU::UInt8, GPU::Int32]) { |x, y| x + y }.dtypes == [1, 3])
+assert_raise("dtypes: with the wrong number of classes -> ArgumentError", ArgumentError) do
+  GPU.kernel(dtypes: [GPU::UInt8, GPU::UInt8]) { |x| x }
+end
+assert_raise("dtypes: with something that is not an array class -> TypeError", TypeError) do
+  GPU.kernel(dtypes: Integer) { |x| x }
+end
+assert_raise("a kernel compiled from GLSL has no block to compile for a UInt8 -> TypeError", TypeError) do
+  GPU::Kernel.compile(GPU.kernel_source { |x| x }, 1, 0).call(u8)
+end
+assert_raise("an Integer outside 32 bits among integers -> RangeError", RangeError) do
+  i32.map { |x| x + 3_000_000_000 }
+end
+assert_array("...but it is fine among floats", GPU::SFloat, [3e9], GPU::SFloat[0].map { |x| x + 3_000_000_000 })
+
+# reductions are float32, whatever the input
+assert_near("sum { } over a UInt8 is a Float", 940.0, u8.sum { |x| x * 2 })
+assert_true("sum without a block is still mruby-gpu-narray's exact Integer", u8.sum == 470, u8.sum.inspect)
+assert_near("reduce: :max over an Int32", 100000.0, GPU.kernel(reduce: :max) { |x| x }.call(i32))
+assert_near("reduce: :min over an Int32", -7.0, GPU.kernel(reduce: :min) { |x| x }.call(i32))
+assert_near("dot of two Int32", 32.0, GPU::Int32[1, 2, 3].dot(GPU::Int32[4, 5, 6]))
+assert_near("dot of a UInt8 and an SFloat", 6.5, GPU::UInt8[1, 2, 3].dot(GPU::SFloat[0.5, 1.5, 1]))
+
+# ---- the element's index ----
+# (index, row and col are methods of the block's context: a local variable of
+# the same name outside the block would hide them.)
+assert_array("index is the position, a float among floats", GPU::SFloat,
+             [0.5, 3.0, 5.0, 7.0, 9.0], f32.map { |x| x + index })
+assert_array("...and an integer among integers", GPU::Int32, [-7, 8, 100002, 3, 3], i32.map { |x| x + index })
+assert_array("index alone has the array's dtype", GPU::UInt16, [0, 1, 2, 3, 4], u16.map { index })
+assert_array("index past one workgroup", GPU::Int32, (0...1000).to_a, GPU::Int32.new(1000).fill(0).map { index })
+assert_array("index in a condition", GPU::UInt8, [250, 10, 0, 0, 0], u8.map { |x| where(index < 2, x, 0) })
+assert_array("index in map2", GPU::Int32, [0, 11, 22], GPU::Int32[0, 1, 2].map2(GPU::Int32[0, 10, 20]) { |x, y| y + index })
+assert_near("index in a reduction", 0.0 + 1 + 2 + 3 + 4, f32.sum { index })
+assert_array("row and col of a one-dimensional array are its index and 0", GPU::Int32,
+             [0, 10, 20], GPU::Int32[0, 0, 0].map { row * 10 + col })
+
+image = GPU::SFloat.new(3, 4).fill(0)
+assert_array("row and col of [3, 4]", GPU::SFloat,
+             [[0.0, 1.0, 2.0, 3.0], [10.0, 11.0, 12.0, 13.0], [20.0, 21.0, 22.0, 23.0]],
+             image.map { |x| x + row * 10 + col })
+bytes = GPU::UInt8.new(5, 7).seq
+assert_array("a two-dimensional UInt8 keeps its shape and its dtype", GPU::UInt8,
+             (0...5).map { |r| (0...7).map { |c| 255 - (r * 7 + c) } }, bytes.map { |x| -x + 255 })
+assert_array("row and col of a UInt8 [5, 7]", GPU::UInt8,
+             (0...5).map { |r| (0...7).map { |c| r * 16 + c } }, bytes.map { row * 16 + col })
+assert_array("a checkerboard from row and col", GPU::UInt8,
+             (0...5).map { |r| (0...7).map { |c| (r + c) % 2 == 0 ? 255 : 0 } },
+             bytes.map { where((row + col) / 2 * 2 == row + col, 255, 0) })
+cube = GPU::Int32.new(2, 3, 2).fill(0)
+assert_array("index(d) in three dimensions", GPU::Int32,
+             [[[0, 1], [10, 11], [20, 21]], [[100, 101], [110, 111], [120, 121]]],
+             cube.map { index(0) * 100 + index(1) * 10 + index(2) })
+assert_array("index(3) of four dimensions", GPU::Int32, [[[[0, 1, 2]], [[0, 1, 2]]]],
+             GPU::Int32.new(1, 2, 1, 3).fill(0).map { index(3) })
+assert_array("a dimension the array does not have is 0", GPU::Int32,
+             [[0, 1], [10, 11]], GPU::Int32.new(2, 2).fill(0).map { index(0) * 10 + index(1) + index(2) * 1000 })
+assert_true("one shader for every shape: the shape is push constants",
+            GPU.kernel { row + col }.equal?(GPU.kernel { row + col }) &&
+            GPU.kernel_source { row + col }.include?("uint c1 = (idx / pc.s1) % pc.e1;"),
+            GPU.kernel_source { row + col })
+assert_true("a block that does not ask for a coordinate gets no shape",
+            GPU.kernel_source { |x| x + index }.include?("{ uint n; } pc;"))
+assert_raise("index(4) -> ArgumentError", ArgumentError) { image.map { index(4) } }
+assert_raise("index(-1) -> ArgumentError", ArgumentError) { image.map { index(-1) } }
+
+# ---- GPU.fuse with integer dtypes and the index ----
+sum2 = GPU.fuse { |x, y| x + y }
+assert_array("fuse: UInt8 with an Integer is a UInt8", GPU::UInt8, [4, 20, 13, 210, 17], sum2.call(u8, 10))
+assert_array("fuse: UInt8 with a Float is an SFloat", GPU::SFloat, [250.5, 10.5, 3.5, 200.5, 7.5], sum2.call(u8, 0.5))
+assert_array("fuse: an Integer first", GPU::UInt8, [4, 20, 13, 210, 17], sum2.call(10, u8))
+assert_array("fuse: UInt8 with UInt16", GPU::UInt16, [249, 11, 5, 203, 1007], sum2.call(u8, u16))
+assert_array("fuse: Int32 with SFloat", GPU::SFloat, [-6.5, 9.0, 100003.0, 4.0, 4.0], sum2.call(i32, f32))
+assert_array("fuse: UInt8 [1, 3] with UInt8 [2, 1]", GPU::UInt8, [[11, 12, 13], [21, 22, 23]],
+             sum2.call(GPU::UInt8[[1, 2, 3]], GPU::UInt8[[10], [20]]))
+assert_array("fuse: UInt16 [2, 3] with Int32 [3]", GPU::Int32, [[-1, 0, 1], [2, 3, 4]],
+             sum2.call(GPU::UInt16[[0, 1, 2], [3, 4, 5]], GPU::Int32[-1, -1, -1]))
+assert_array("fuse: a stretched UInt8 with an SFloat", GPU::SFloat, [[1.5, 2.5], [1.5, 2.5]],
+             sum2.call(GPU::UInt8[1, 2], GPU::SFloat[[0.5, 0.5], [0.5, 0.5]]))
+assert_true("the signature names the dtypes when one is not float32",
+            sum2.signature(u8, 10) == "0:es:bi" && sum2.signature(u8, 0.5) == "0:es:bf" &&
+            sum2.signature(u16, i32) == "0:ee:wi" && sum2.signature(f32, 2) == "0:es:fi" &&
+            sum2.signature(f32, 2.0) == "0:es" &&
+            sum2.signature(GPU::UInt8[[1, 2, 3]], GPU::UInt8[[10], [20]]) == "2:bb:bb",
+            [sum2.signature(u8, 10), sum2.signature(u16, i32), sum2.signature(f32, 2)].inspect)
+assert_true("among integers an Integer is an int in the shader, and its value a push constant",
+            sum2.glsl(u8, 10).include?("int y = pc.s1;") && sum2.glsl(u8, 10) == sum2.glsl(u8, -3))
+assert_raise("fuse: an Integer outside 32 bits among integers -> RangeError", RangeError) do
+  sum2.call(i32, 3_000_000_000)
+end
+assert_array("fuse: uint8() gives a UInt8 from floats", GPU::UInt8, [0, 3, 4, 6, 7],
+             GPU.fuse { |x, gain| uint8(x * gain) }.call(f32, 1.5))
+assert_true("fuse: an integer result is one dispatch", dispatches { sum2.call(u8, u16).to_a } == ["fuse"])
+# A GPU::SComplex of shape S is a float32 buffer of shape S + [2]: as a
+# float32 array its real and imaginary parts would be separate elements.
+spectrum = GPU::SFloat[1, 2, 3, 4].rfft
+assert_raise_with("map over a GPU::SComplex -> TypeError", TypeError, "GPU::SComplex", "argument 1") do
+  spectrum.map { |x| x * 2 }
+end
+assert_raise_with("map2 with a GPU::SComplex second -> TypeError", TypeError, "GPU::SComplex", "argument 2") do
+  GPU::SFloat.new(*spectrum.shape, 2).fill(1).map2(spectrum) { |x, y| x + y }
+end
+assert_raise("map2 of two GPU::SComplex -> TypeError", TypeError) { spectrum.map2(spectrum) { |x, y| x + y } }
+assert_raise("GPU.kernel called with a GPU::SComplex -> TypeError", TypeError) do
+  GPU.kernel { |x| x }.call(spectrum)
+end
+# mruby-gpu-narray's own GPU::SComplex#sum refuses before a kernel is reached.
+assert_raise_with("sum { } over a GPU::SComplex -> NoMethodError, from mruby-gpu-narray",
+                  NoMethodError, "GPU::SComplex") { spectrum.sum { |x| x } }
+assert_raise("...and a reduction kernel called with one -> TypeError", TypeError) do
+  GPU.kernel(reduce: :sum) { |x| x }.call(spectrum)
+end
+assert_raise("dot with a GPU::SComplex -> TypeError", TypeError) { spectrum.dot(spectrum) }
+assert_true("the parts of a GPU::SComplex are GPU::SFloat, and those a block takes",
+            spectrum.magnitude.map { |x| x * 2 }.class == GPU::SFloat &&
+            spectrum.real.map { |x| x * 2 }.to_a == spectrum.real.to_a.map { |v| v * 2 })
+assert_raise("fuse: a GPU::SComplex is still refused -> TypeError", TypeError) do
+  sum2.call(f32, GPU::SFloat[1, 2, 3, 4].rfft)
+end
+
+place = GPU.fuse { |x| x + row * 10 + col }
+assert_array("fuse: row and col", GPU::SFloat,
+             [[0.0, 1.0, 2.0, 3.0], [10.0, 11.0, 12.0, 13.0], [20.0, 21.0, 22.0, 23.0]], place.call(image))
+assert_array("fuse: row and col among integers", GPU::UInt8, [[0, 1], [10, 11]], place.call(GPU::UInt8[[0, 0], [0, 0]]))
+assert_true("fuse: a block that reads a coordinate has the rank in its signature",
+            place.signature(image) == "2:e" && place.signature(f32) == "1:e", place.signature(image))
+assert_array("fuse: row and col are the result's, when arrays are stretched", GPU::Int32,
+             [[0, 1, 2], [10, 11, 12]],
+             GPU.fuse { |x, y| x + y + row * 10 + col }.call(GPU::Int32[[0, 0, 0]], GPU::Int32[[0], [0]]))
+assert_array("fuse: index is the position in the result", GPU::Int32, [[0, 1, 2], [3, 4, 5]],
+             GPU.fuse { |x, y| x + y + index }.call(GPU::Int32[[0, 0, 0]], GPU::Int32[[0], [0]]))
+assert_array("fuse: a dimension the result does not have is 0", GPU::Int32, [0, 1, 2],
+             GPU.fuse { |x| x + index(0) + index(2) * 100 }.call(GPU::Int32[0, 0, 0]))
+
+# ---- the review of #21 ----
+
+# Two blocks that print the same GLSL for GPU::SFloat arrays are two kernels:
+# for other dtypes they print different GLSL. Each pair in both orders.
+ku8 = GPU::UInt8[100, 200]
+ki32 = GPU::Int32[7, -7]
+[["x * 2 and float(x) * 2",
+  proc { |x| x * 2 }, [GPU::UInt8, [200, 144]], proc { |x| float(x) * 2 }, [GPU::SFloat, [200.0, 400.0]], ku8],
+ ["x / 2 and x / 2.0",
+  proc { |x| x / 2 }, [GPU::Int32, [3, -4]], proc { |x| x / 2.0 }, [GPU::SFloat, [3.5, -3.5]], ki32],
+ ["x + 3 and x + 3.0",
+  proc { |x| x + 3 }, [GPU::Int32, [10, -4]], proc { |x| x + 3.0 }, [GPU::SFloat, [10.0, -4.0]], ki32],
+ ["x + index and x + float(index)",
+  proc { |x| x + index }, [GPU::Int32, [7, -6]], proc { |x| x + float(index) }, [GPU::SFloat, [7.0, -6.0]], ki32]
+].each do |name, b1, want1, b2, want2, input|
+  [[b1, want1, b2, want2], [b2, want2, b1, want1]].each_with_index do |(first, wf, second, ws), order|
+    kf = GPU.kernel(&first)          # compiled for GPU::SFloat first, as in the review
+    ks = GPU.kernel(&second)
+    rf = kf.call(input)
+    rs = ks.call(input)
+    assert_true("#{name} are two kernels (order #{order + 1})",
+                !kf.equal?(ks) && rf.class == wf[0] && rf.to_a == wf[1] && rs.class == ws[0] && rs.to_a == ws[1],
+                "#{rf.class} #{rf.to_a.inspect}, #{rs.class} #{rs.to_a.inspect}")
+  end
+end
+assert_array("map after a kernel with the same float32 shader", GPU::SFloat, [500.0, 1000.0],
+             (GPU.kernel { |x| x * 5 }; ku8.map { |x| float(x) * 5 }))
+i16 = GPU::Int32[65536]
+GPU::Int32[1].dot(GPU::Int32[1])
+assert_near("a reduction kernel written like dot is not dot's", 4294967296.0,
+            GPU.kernel(reduce: :sum) { |x, y| float(x) * float(y) }.call(i16, i16), 1.0)
+assert_near("...nor x * y after it: it wraps, as a block does", 0.0,
+            GPU.kernel(reduce: :sum) { |x, y| x * y }.call(i16, i16), 0.0)
+assert_true("the same block twice is still one kernel",
+            GPU.kernel { |x| x * 2 + 1 }.equal?(GPU.kernel { |x| x * 2 + 1 }))
+assert_true("two loops that differ only in where the round is used are two kernels",
+            !GPU.kernel { |x| iterate(x, 2) { |acc, i| iterate(acc, 2) { |b, j| b + i } } }
+               .equal?(GPU.kernel { |x| iterate(x, 2) { |acc, i| iterate(acc, 2) { |b, j| b + j } } }))
+
+# Integers wrap around at 32 bits, as mruby-gpu-narray's do. (Metal takes a
+# signed overflow for undefined; the shader computes in uints.)
+imin = -2147483648
+wa = GPU::Int32[-1, imin]
+assert_array("Int32 + wraps like narray's", GPU::Int32, (wa + imin).to_a, wa.map { |x| x + imin })
+assert_array("Int32 + wraps: the values", GPU::Int32, [2147483647, 0], wa.map { |x| x + imin })
+assert_array("Int32 - wraps", GPU::Int32, [2147483647, 2147483646],
+             GPU::Int32[imin, 2147483647].map { |x| x - 1 })
+wm = GPU::Int32[imin]
+[2, 256, 65536, 3, -1, 7, imin, 2147483647].each do |d|
+  assert_array("Int32 minimum / #{d} is narray's", GPU::Int32, (wm / d).to_a, wm.map { |x| x / d })
+end
+assert_array("Int32 minimum / 2", GPU::Int32, [-1073741824], wm.map { |x| x / 2 })
+assert_array("Int32 minimum / itself", GPU::Int32, [1], wm.map { |x| x / imin })
+assert_array("-x of the Int32 minimum is itself", GPU::Int32, [imin, -5], GPU::Int32[imin, 5].map { |x| -x })
+assert_array("(x * 2) / 2 wraps in the middle", GPU::Int32, [-1073741824],
+             GPU::Int32[1073741824].map { |x| (x * 2) / 2 })
+assert_array("x + 1 > x is false at the Int32 maximum", GPU::Int32, [0, 1],
+             GPU::Int32[2147483647, 5].map { |x| where(x + 1 > x, 1, 0) })
+assert_array("UInt16 x * x / 3 wraps at 32 bits before the division", GPU::UInt16, [23389],
+             GPU::UInt16[46341].map { |x| x * x / 3 })
+assert_array("fuse: a number passed at call time wraps too", GPU::Int32, [2147483647, 0],
+             GPU.fuse { |x, s| x + s }.call(wa, imin))
+assert_array("fuse: Int32 minimum / a number passed at call time", GPU::Int32, [-1073741824],
+             GPU.fuse { |x, s| x / s }.call(wm, 2))
+assert_array("map2: Int32 * wraps", GPU::Int32, [0, -2],
+             GPU::Int32[65536, 2147483647].map2(GPU::Int32[65536, 2]) { |x, y| x * y })
+# A division by zero inside a division: no path of floor_div divides by zero.
+assert_array("x / uint16(127 / (y * 0)) is x / 0, which is 0", GPU::Int32, [0, 0, 0, 0],
+             GPU::Int32[-1946184566, imin, 7, 100].map2(GPU::UInt8[229, 1, 128, 0]) { |x, y| x / uint16(GPU::Expr.wrap(127) / (y * index(1))) })
+assert_array("x / (y / 3) with y = 0", GPU::Int32, [0, 0],
+             GPU::Int32[imin, 9].map2(GPU::Int32[0, 0]) { |x, y| x / (y / 3) })
+
+# A number without a dtype takes the type of what it meets; an operation on
+# such numbers alone is computed in the first array's type, wherever it is.
+img8 = GPU::UInt8[[10, 10, 10, 10]]
+assert_array("UInt8: x * 0.5 + col / 2 divides integers", GPU::SFloat, [[5.0, 5.0, 6.0, 6.0]],
+             img8.map { |x| x * 0.5 + col / 2 })
+assert_array("UInt8: where(x > 0, 7, 0) / 2 + x * 0.0 is 3", GPU::SFloat, [[3.0, 3.0, 3.0, 3.0]],
+             img8.map { |x| where(x > 0, 7, 0) / 2 + x * 0.0 })
+assert_array("UInt8: x * 0.5 + col keeps a single number a float", GPU::SFloat, [[5.0, 6.0, 7.0, 8.0]],
+             img8.map { |x| x * 0.5 + col })
+assert_near("UInt8: sum { index / 2 } divides integers", 2.0, GPU::UInt8.new(4).fill(0).sum { index / 2 }, 0.0)
+assert_array("UInt8: float(index / 2) divides integers", GPU::SFloat, [0.0, 0.0, 1.0, 1.0],
+             GPU::UInt8.new(4).fill(0).map { |x| float(index / 2) + x })
+assert_array("fuse: x * 0.5 + a / b with Integers a and b over a UInt8", GPU::SFloat, [8.0],
+             GPU.fuse { |x, a, b| x * 0.5 + a / b }.call(GPU::UInt8[10], 7, 2))
+assert_array("SFloat: int32((index - 7) / 2) divides floats, then truncates", GPU::Int32, [-3, -3, -2, -2],
+             GPU::SFloat.new(4).fill(0).map { |x| int32((index - 7) / 2) })
+assert_array("SFloat: int32(x) + index / 2 divides floats, and an integer takes it truncated",
+             GPU::Int32, [5, 5, 6, 6], GPU::SFloat.new(4).fill(5).map { |x| int32(x) + index / 2 })
+assert_array("SFloat: a float too large for an integer is saturated, as int32() does", GPU::Int32,
+             [0, 2147483647], GPU::SFloat.new(2).fill(5).map { |x| int32(x) * 0 + index * 65536 * 65536 })
+assert_array("SFloat: int32(x) + index stays an integer", GPU::Int32, [5, 6, 7, 8],
+             GPU::SFloat.new(4).fill(5).map { |x| int32(x) + index })
+assert_array("Int32: x + (index < 2) compares integers", GPU::Int32, [1, 1, 0, 0],
+             GPU::Int32.new(4).fill(0).map { |x| x + where(index / 2 < 1, 1, 0) })
+
+# Reductions: the block's value becomes a float, then it is summed. dot is
+# float(x) * float(y), so a product of integers does not wrap.
+u65 = GPU::UInt16[65535, 65535]
+assert_near("UInt16 dot does not wrap at 32 bits", 8589672450.0, u65.dot(u65), 4096.0)
+i65 = GPU::Int32[65536, 3]
+assert_near("Int32 dot does not wrap at 32 bits", 4294967305.0, i65.dot(i65), 1024.0)
+assert_near("Int32 dot is the dot with an SFloat", i65.dot(GPU::SFloat[65536, 3]), i65.dot(i65), 0.0)
+assert_near("Int32 dot of small values is exact", 14.0, GPU::Int32[1, 2, 3].dot(GPU::Int32[1, 2, 3]), 0.0)
+assert_near("sum { x * x } over an Int32 wraps as the block does in map", 9.0, i65.sum { |x| x * x }, 0.0)
+assert_near("sum { float(x) * float(x) } does not", 4294967305.0, i65.sum { |x| float(x) * float(x) }, 1024.0)
+
+# GPU.fuse: an Integer argument is the Integer written in the block.
+sf7 = GPU::SFloat[7.0, 200.0]
+assert_array("fuse: int32(x) / s with an Integer s among SFloat arrays", GPU::Int32, [3, 100],
+             GPU.fuse { |x, s| int32(x) / s }.call(sf7, 2))
+assert_array("fuse: ...and with a Float s", GPU::SFloat, [3.5, 100.0],
+             GPU.fuse { |x, s| int32(x) / s }.call(sf7, 2.0))
+assert_array("fuse: uint8(x) + s with an Integer s", GPU::UInt8, [107, 44],
+             GPU.fuse { |x, s| uint8(x) + s }.call(sf7, 100))
+assert_array("fuse: x / s with an Integer s among SFloat arrays is a float division", GPU::SFloat, [3.5, 100.0],
+             GPU.fuse { |x, s| x / s }.call(sf7, 2))
+assert_array("fuse: a / b with two Integers over an SFloat is 3.5", GPU::SFloat, [10.5, 203.5],
+             GPU.fuse { |x, a, b| x + a / b }.call(sf7, 7, 2))
+assert_raise_with("fuse: an Integer outside 32 bits among SFloat arrays -> RangeError", RangeError, "argument 2") do
+  GPU.fuse { |x, s| x + s }.call(sf7, 2**40)
+end
+assert_array("fuse: ...as a Float it is fine", GPU::SFloat, [1099511627776.0, 1099511627776.0],
+             GPU.fuse { |x, s| x * 0 + s }.call(sf7, (2**40).to_f))
+
+# -(-7) must not print as GLSL's "--".
+assert_array("-float(-7) compiles", GPU::SFloat, [10.0], GPU::SFloat[3.0].map { |x| -float(-7) + x })
+assert_array("-int32(-5) compiles", GPU::Int32, [8], GPU::Int32[3].map { |x| -int32(-5) + x })
+minus = -2.5
+assert_array("minus a negative captured local compiles", GPU::SFloat, [5.5],
+             GPU::SFloat[3.0].map { |x| x + (-GPU::Expr.wrap(minus)) })
+assert_array("-(-x)", GPU::Int32, [3], GPU::Int32[3].map { |x| -(-x) })
+
+# Any other Numeric is a float.
+class Third < Numeric
+  def to_f; 0.25; end
+end
+assert_array("a Numeric that is neither Integer nor Float is its to_f", GPU::SFloat, [2.0],
+             GPU::SFloat[8.0].map { |x| x * Third.new })
+if Object.respond_to?(:const_defined?) && Object.const_defined?(:Rational)
+  assert_array("a Rational is a float", GPU::SFloat, [2.0], GPU::SFloat[8.0].map { |x| x * Rational(1, 4) })
+  assert_array("a Rational with an integer array gives an SFloat", GPU::SFloat, [2.0],
+               GPU::Int32[8].map { |x| x * Rational(1, 4) })
+end
 
 # ---- summary ----
 puts

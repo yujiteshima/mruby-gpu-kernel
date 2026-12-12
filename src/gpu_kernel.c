@@ -45,9 +45,29 @@ typedef struct {
   gpu_rt_pipeline *pipeline;
   int inputs;   /* input arrays: 1 or 2, or any number for a fused kernel */
   int reduce;   /* REDUCE_NONE for element-wise, else how partials combine */
-  int words;    /* 32-bit words of push constants: 1, or what GPU.fuse needs */
+  int words;    /* 32-bit words of push constants: 1, 7 with the shape, or what GPU.fuse needs */
   int fused;    /* compiled for GPU.fuse: run by GPU::Fused#call, not Kernel#call */
+  gpu_rt_dtype in_dtype[2];   /* what the shader reads its inputs as (not for a fused kernel) */
+  gpu_rt_dtype out_dtype;     /* what it writes */
+  int shape;    /* the block reads index(d): the push constants carry the shape */
 } GpuKernel;
+
+/* Push constants of a kernel whose block reads index(d): n, then s0, s1, e1,
+ * s2, e2, e3 (GPU::Kernel.coordinates in mrblib/gpu_kernel.rb). */
+#define KERNEL_SHAPE_WORDS 7
+
+/* The class mruby-gpu-narray has for a dtype. Looked up, not kept: the
+ * classes are that gem's. */
+static struct RClass *dtype_class(mrb_state *mrb, gpu_rt_dtype dtype) {
+  static const char *const names[GPU_RT_DTYPE_COUNT] = { "SFloat", "UInt8", "UInt16", "Int32" };
+  return mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), names[dtype]);
+}
+
+/* UInt8 and UInt16 are packed into 32-bit words, and one thread writes one
+ * whole word: this many elements. */
+static uint32_t elements_per_thread(gpu_rt_dtype dtype) {
+  return dtype == GPU_RT_DTYPE_UINT8 ? 4 : dtype == GPU_RT_DTYPE_UINT16 ? 2 : 1;
+}
 
 static void kernel_free(mrb_state *mrb, void *p) {
   GpuKernel *k = (GpuKernel *)p;
@@ -94,7 +114,11 @@ static uint8_t *read_file(const char *path, size_t *size) {
  */
 static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
                                 const char *src, mrb_int src_len,
-                                int inputs, int reduce, int words, int fused) {
+                                int inputs, int reduce, int words, int fused,
+                                mrb_int in_dtypes, mrb_int out_dtype, int shape) {
+  if (out_dtype < 0 || out_dtype >= GPU_RT_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown dtype codes %i and %i", in_dtypes, out_dtype);
+  }
   struct RClass *cerr = gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE);
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
 
@@ -174,6 +198,10 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
   k->reduce = reduce;
   k->words = words;
   k->fused = fused;
+  k->in_dtype[0] = (gpu_rt_dtype)(in_dtypes & 3);
+  k->in_dtype[1] = (gpu_rt_dtype)((in_dtypes >> 2) & 3);
+  k->out_dtype = (gpu_rt_dtype)out_dtype;
+  k->shape = shape;
 
   struct RObject *obj = (struct RObject *)mrb_obj_alloc(mrb, MRB_TT_CDATA, klass);
   mrb_value kernel = mrb_obj_value(obj);
@@ -184,11 +212,17 @@ static mrb_value compile_kernel(mrb_state *mrb, struct RClass *klass,
   return kernel;
 }
 
-/* GPU::Kernel.compile(glsl_source, inputs, reduce_code) -> GPU::Kernel */
+/* GPU::Kernel.compile(glsl_source, inputs, reduce_code,
+ *                     in_dtypes = 0, out_dtype = 0, shape = 0) -> GPU::Kernel
+ *
+ * The last three say what the GLSL expects, and are all float32 and no shape
+ * when left out: the dtype codes of the inputs (the first in bits 0-1, the
+ * second in bits 2-3), the dtype of the output, and whether the push
+ * constants carry the shape. */
 static mrb_value kernel_s_compile(mrb_state *mrb, mrb_value self) {
   const char *src;
-  mrb_int src_len, inputs, reduce;
-  mrb_get_args(mrb, "sii", &src, &src_len, &inputs, &reduce);
+  mrb_int src_len, inputs, reduce, in_dtypes = 0, out_dtype = 0, shape = 0;
+  mrb_get_args(mrb, "sii|iii", &src, &src_len, &inputs, &reduce, &in_dtypes, &out_dtype, &shape);
 
   if (inputs != 1 && inputs != 2) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "a kernel takes 1 or 2 inputs, got %i", inputs);
@@ -197,7 +231,8 @@ static mrb_value kernel_s_compile(mrb_state *mrb, mrb_value self) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown reduction code %i", reduce);
   }
   return compile_kernel(mrb, mrb_class_ptr(self), src, src_len,
-                        (int)inputs, (int)reduce, 1, 0);
+                        (int)inputs, (int)reduce, shape ? KERNEL_SHAPE_WORDS : 1, 0,
+                        in_dtypes, out_dtype, shape ? 1 : 0);
 }
 
 /* Append a shape, as "[2, 3]", to a message. */
@@ -230,10 +265,12 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
       (mrb_int)k->inputs, argc);
   }
 
+  struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
+
   /* Copy out of the VM stack before allocating anything. */
   mrb_value args[2] = {mrb_nil_value(), mrb_nil_value()};
   gpu_rt_buffer *in[2] = {NULL, NULL};
-  uint32_t len[2] = {0, 0};   /* float32 elements */
+  gpu_rt_dtype dtype[2] = {GPU_RT_DTYPE_FLOAT32, GPU_RT_DTYPE_FLOAT32};
   for (mrb_int i = 0; i < argc; i++) {
     args[i] = argv[i];
     in[i] = gpu_rt_buffer_check(mrb, args[i]);
@@ -241,77 +278,119 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
       mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
                  mrb_obj_classname(mrb, args[i]));
     }
-    /* The shader reads every input as float32. An array of another dtype
-     * with the same shape is shorter in bytes, so reading it would run past
-     * its end: refuse it here. (GPU::SComplex is float32.) */
-    if (gpu_rt_buffer_dtype(mrb, in[i]) != GPU_RT_DTYPE_FLOAT32) {
+    /* A GPU::SComplex of shape S is a float32 buffer of shape S + [2]. As a
+     * float32 array its real and imaginary parts would be separate elements,
+     * and the result would not be complex: refuse it, as GPU.fuse does. */
+    if (mrb_obj_is_kind_of(mrb, args[i], scomplex)) {
       mrb_raisef(mrb, E_TYPE_ERROR,
-        "a kernel takes float32 arrays (GPU::SFloat) for now, got %s as argument %i",
+        "a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, "
+        "got %s as argument %i (a block has no complex numbers; "
+        "take #real or #magnitude first)",
         mrb_obj_classname(mrb, args[i]), i + 1);
     }
-    len[i] = (uint32_t)(gpu_rt_buffer_size(mrb, in[i]) / sizeof(float));
+    dtype[i] = gpu_rt_buffer_dtype(mrb, in[i]);
   }
   /* Two arrays must have one shape: [2, 3] with [3, 2] is an error although
    * the element counts agree. Broadcasting is GPU.fuse's. */
+  uint32_t ndim = gpu_rt_buffer_ndim(mrb, in[0]);
+  uint32_t shape[GPU_RT_MAX_DIMS];
+  gpu_rt_buffer_shape(mrb, in[0], shape);
   if (k->inputs == 2) {
-    uint32_t nd[2], sh[2][GPU_RT_MAX_DIMS];
-    for (int i = 0; i < 2; i++) {
-      nd[i] = gpu_rt_buffer_ndim(mrb, in[i]);
-      gpu_rt_buffer_shape(mrb, in[i], sh[i]);
-    }
-    if (nd[0] != nd[1] || memcmp(sh[0], sh[1], sizeof(sh[0])) != 0) {
+    uint32_t ndim1 = gpu_rt_buffer_ndim(mrb, in[1]);
+    uint32_t shape1[GPU_RT_MAX_DIMS];
+    gpu_rt_buffer_shape(mrb, in[1], shape1);
+    if (ndim != ndim1 || memcmp(shape, shape1, sizeof(shape)) != 0) {
       mrb_value msg = mrb_str_new_lit(mrb, "shape mismatch: ");
-      cat_shape(mrb, msg, sh[0], nd[0]);
+      cat_shape(mrb, msg, shape, ndim);
       mrb_str_cat_lit(mrb, msg, " vs ");
-      cat_shape(mrb, msg, sh[1], nd[1]);
+      cat_shape(mrb, msg, shape1, ndim1);
       mrb_str_cat_lit(mrb, msg, " (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)");
       mrb_exc_raise(mrb, mrb_exc_new_str(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE), msg));
     }
   }
 
+  /* A kernel reads its inputs as the dtypes it was compiled for. For other
+   * arrays the Ruby side compiles the block again, and keeps that kernel in
+   * @variants, which is also what keeps it alive here. */
+  if (dtype[0] != k->in_dtype[0] || (k->inputs == 2 && dtype[1] != k->in_dtype[1])) {
+    mrb_value codes[2] = { mrb_fixnum_value(dtype[0]), mrb_fixnum_value(dtype[1]) };
+    mrb_value variant = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "variant"),
+                                         k->inputs, codes);
+    int inputs = k->inputs;
+    k = (GpuKernel *)DATA_GET_PTR(mrb, variant, &gpu_kernel_type, GpuKernel);
+    if (k->fused || k->inputs != inputs || dtype[0] != k->in_dtype[0] ||
+        (inputs == 2 && dtype[1] != k->in_dtype[1])) {
+      mrb_raise(mrb, E_RUNTIME_ERROR, "GPU::Kernel#variant returned a kernel for other arrays");
+    }
+  }
+
   /* What the shader relies on, whatever was checked above: every input holds
-   * at least the n float32 words it reads. */
-  if (k->inputs == 2 && len[1] < len[0]) {
-    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
-      "the second array holds %i float32 elements and the kernel reads %i",
-      (mrb_int)len[1], (mrb_int)len[0]);
+   * the n elements it reads, as the dtype the kernel reads it as. An array of
+   * one shape and a narrower dtype is shorter in bytes, and reading it as the
+   * wider one would run past its end. */
+  uint32_t n = (uint32_t)gpu_rt_buffer_count(mrb, in[0]);
+  for (int i = 0; i < k->inputs; i++) {
+    size_t need = (size_t)n * gpu_rt_dtype_size(mrb, k->in_dtype[i]);
+    if (gpu_rt_buffer_size(mrb, in[i]) < need) {
+      mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
+        "argument %d holds %i bytes and the kernel reads %i",
+        i + 1, (mrb_int)gpu_rt_buffer_size(mrb, in[i]), (mrb_int)need);
+    }
   }
 
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
-  uint32_t n = len[0];
   uint32_t groups = (n + 255) / 256;
+  uint32_t pc[KERNEL_SHAPE_WORDS] = { n };
+  if (k->shape) {
+    /* The shape padded on the right with 1: e1, e2, e3, and the elements one
+     * step in each dimension covers: s0, s1, s2. */
+    uint32_t e[GPU_RT_MAX_DIMS];
+    for (uint32_t d = 0; d < GPU_RT_MAX_DIMS; d++) e[d] = d < ndim ? shape[d] : 1;
+    pc[6] = e[3];
+    pc[5] = e[2];
+    pc[4] = e[3];                 /* s2 */
+    pc[3] = e[1];
+    pc[2] = e[2] * e[3];          /* s1 */
+    pc[1] = e[1] * e[2] * e[3];   /* s0 */
+  }
   gpu_rt_buffer *bufs[3] = {in[0], in[1], NULL};   /* inputs, then the output */
   gpu_rt_buffer_desc out_desc = { .usage = GPU_RT_BUFFER_STORAGE };
   gpu_rt_dispatch_desc dispatch = {
     .pipeline = k->pipeline,
     .buffers = bufs, .buffer_count = (uint32_t)k->inputs + 1,
-    .push_constants = &n, .push_constant_size = sizeof(n),
+    .push_constants = pc, .push_constant_size = (uint32_t)k->words * sizeof(uint32_t),
     .groups = { groups },
     .label = "kernel",
   };
 
   if (k->reduce == REDUCE_NONE) {
-    /* The result has the first array's shape. */
-    out_desc.ndim = gpu_rt_buffer_ndim(mrb, in[0]);
-    gpu_rt_buffer_shape(mrb, in[0], out_desc.shape);
+    /* The result has the first array's shape and the dtype of the block's
+     * expression. */
+    uint32_t per = elements_per_thread(k->out_dtype);
+    dispatch.groups[0] = ((n + per - 1) / per + 255) / 256;
+    out_desc.dtype = k->out_dtype;
+    out_desc.ndim = ndim;
+    memcpy(out_desc.shape, shape, sizeof(out_desc.shape));
+    struct RClass *klass = dtype_class(mrb, k->out_dtype);
     gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
     /* Wrapped before dispatching: a failed dispatch raises, and the GC can
      * only free what it owns. */
-    mrb_value result = gpu_rt_buffer_wrap(mrb, mrb_obj_class(mrb, args[0]), out);
+    mrb_value result = gpu_rt_buffer_wrap(mrb, klass, out);
     bufs[k->inputs] = out;
     gpu_rt_dispatch(mrb, &dispatch);
     return result;
   }
 
-  /* Reduction: one partial per workgroup, combined here in double precision
-   * (the same arrangement as mruby-gpu-narray's #sum). */
+  /* Reduction: one float32 partial per workgroup, combined here in double
+   * precision (the same arrangement as mruby-gpu-narray's #sum). */
   if (n == 0) {
     if (k->reduce == REDUCE_SUM) return mrb_float_value(mrb, 0.0);
     mrb_raise(mrb, E_ARGUMENT_ERROR, "min/max of an empty array");
   }
   out_desc.size = (size_t)groups * sizeof(float);
+  struct RClass *scratch = dtype_class(mrb, GPU_RT_DTYPE_FLOAT32);   /* before the buffer: it can raise */
   gpu_rt_buffer *partial = gpu_rt_buffer_create(mrb, ctx, &out_desc);
-  gpu_rt_buffer_wrap(mrb, mrb_obj_class(mrb, args[0]), partial);   /* GC-owned scratch */
+  gpu_rt_buffer_wrap(mrb, scratch, partial);   /* GC-owned scratch */
   bufs[k->inputs] = partial;
   gpu_rt_dispatch(mrb, &dispatch);
 
@@ -340,13 +419,19 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
  *
  *     "<rank>:<one letter for each argument>"
  *
- *   s  a scalar; its value is a push constant
+ *   s  a number; its value is a push constant
  *   e  an array with as many elements as the result: read as in[idx]
  *   b  an array that is broadcast: read as in[c0 * st0 + c1 * st1 + ...],
  *      where the stride of a broadcast dimension is 0
  *
- * <rank> is the result's number of dimensions when some argument is `b`, and
- * 0 otherwise, because only `b` needs the coordinates. So "0:ee" serves any
+ * When some argument is not float32, a third part gives each argument's
+ * dtype: f, b, w or i for float32, uint8, uint16 and int32 ("0:es:bi"). A
+ * number is `i`, an int in the shader, when it is an Integer, and `f`, a
+ * float, when it is a Float.
+ *
+ * <rank> is the result's number of dimensions when some argument is `b` or
+ * the block reads index(d), and 0 otherwise, because only they need the
+ * coordinates. So "0:ee" serves any
  * two arrays of one shape, and "2:bb" serves [N, 1] with [1, M] for every N
  * and M. Push constants, in this order, one 32-bit word each:
  *
@@ -367,7 +452,7 @@ typedef struct {
   uint32_t ndim;                            /* of the result */
   uint32_t shape[GPU_RT_MAX_DIMS];
   size_t count;                             /* elements of the result */
-  char sig[FUSE_MAX_ARGS + 8];
+  char sig[2 * FUSE_MAX_ARGS + 8];
   uint32_t words[FUSE_MAX_WORDS];
   int nwords;
 } FusePlan;
@@ -393,9 +478,13 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
       arity, argc);
   }
 
-  struct RClass *sfloat = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SFloat");
+  struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
   char kind[FUSE_MAX_ARGS];
+  char letter[FUSE_MAX_ARGS];       /* the dtype: f, b, w or i */
+  mrb_bool integer[FUSE_MAX_ARGS];  /* a number that is an Integer */
+  mrb_int ival[FUSE_MAX_ARGS];
   float scalar[FUSE_MAX_ARGS];
+  mrb_bool int_arrays = FALSE;
   gpu_rt_buffer *buf[FUSE_MAX_ARGS];
   uint32_t ndim[FUSE_MAX_ARGS];
   uint32_t shape[FUSE_MAX_ARGS][GPU_RT_MAX_DIMS];
@@ -406,22 +495,29 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
   for (mrb_int i = 0; i < argc; i++) {
     mrb_value v = argv[i];
     buf[i] = NULL;
+    integer[i] = FALSE;
+    letter[i] = 'f';
     if (mrb_integer_p(v)) {
       kind[i] = 's';
-      scalar[i] = (float)mrb_integer(v);
+      integer[i] = TRUE;
+      ival[i] = mrb_integer(v);
+      scalar[i] = (float)ival[i];
     } else if (mrb_float_p(v)) {
       kind[i] = 's';
       scalar[i] = (float)mrb_float(v);
-    } else if (mrb_obj_is_kind_of(mrb, v, sfloat) && (buf[i] = gpu_rt_buffer_check(mrb, v)) &&
-               gpu_rt_buffer_dtype(mrb, buf[i]) == GPU_RT_DTYPE_FLOAT32) {
+    } else if (!mrb_obj_is_kind_of(mrb, v, scomplex) && (buf[i] = gpu_rt_buffer_check(mrb, v))) {
+      gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf[i]);
       kind[i] = 'e';
+      letter[i] = "fbwi"[dtype];
+      if (dtype != GPU_RT_DTYPE_FLOAT32) int_arrays = TRUE;
       ndim[i] = gpu_rt_buffer_ndim(mrb, buf[i]);
       gpu_rt_buffer_shape(mrb, buf[i], shape[i]);
       if (ndim[i] > plan->ndim) plan->ndim = ndim[i];
       plan->arrays++;
     } else {
       mrb_raisef(mrb, E_TYPE_ERROR,
-        "GPU.fuse takes GPU::SFloat arrays and numbers, got %s as argument %i",
+        "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, "
+        "got %s as argument %i",
         mrb_obj_classname(mrb, v), i + 1);
     }
   }
@@ -472,7 +568,7 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
 
   /* An array with as many elements as the result is not stretched anywhere,
    * so its elements are in the result's order. */
-  mrb_bool coords = FALSE;
+  mrb_bool coords = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@coords")));
   int a = 0;
   for (mrb_int i = 0; i < argc; i++) {
     if (kind[i] == 's') continue;
@@ -480,9 +576,30 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
     if (gpu_rt_buffer_count(mrb, buf[i]) != plan->count) { kind[i] = 'b'; coords = TRUE; }
   }
 
+  /* An Integer is an int in the shader, whatever the arrays are: there it is
+   * a number without a dtype, like an Integer written in the block. */
+  mrb_bool typed = int_arrays;
+  for (mrb_int i = 0; i < argc; i++) {
+    if (kind[i] != 's' || !integer[i]) continue;
+    if (ival[i] < INT32_MIN || ival[i] > INT32_MAX) {
+      mrb_raisef(mrb, E_RANGE_ERROR,
+        "GPU.fuse: argument %i, %i, does not fit in the 32 bits a kernel computes integers in; "
+        "pass it as a Float",
+        i + 1, ival[i]);
+    }
+    letter[i] = 'i';
+    typed = TRUE;
+  }
+
   int len = snprintf(plan->sig, sizeof(plan->sig), "%u:", coords ? (unsigned)rank : 0u);
   memcpy(plan->sig + len, kind, (size_t)argc);
-  plan->sig[len + argc] = '\0';
+  len += (int)argc;
+  if (typed) {
+    plan->sig[len++] = ':';
+    memcpy(plan->sig + len, letter, (size_t)argc);
+    len += (int)argc;
+  }
+  plan->sig[len] = '\0';
 
   int w = 0;
   plan->words[w++] = (uint32_t)plan->count;
@@ -502,7 +619,13 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
     }
   }
   for (mrb_int i = 0; i < argc; i++) {
-    if (kind[i] == 's') memcpy(&plan->words[w++], &scalar[i], sizeof(float));
+    if (kind[i] != 's') continue;
+    if (letter[i] == 'i') {
+      int32_t bits = (int32_t)ival[i];
+      memcpy(&plan->words[w++], &bits, sizeof(bits));
+    } else {
+      memcpy(&plan->words[w++], &scalar[i], sizeof(float));
+    }
   }
   plan->nwords = w;
 }
@@ -518,8 +641,9 @@ static mrb_value fused_signature(mrb_state *mrb, mrb_value self) {
   return mrb_str_new_cstr(mrb, plan.sig);
 }
 
-/* fused.call(*args) -> GPU::SFloat, in one dispatch. Each argument is a
- * GPU::SFloat or a number; the result has the arrays' broadcast shape. */
+/* fused.call(*args) -> a new array, in one dispatch. Each argument is an
+ * array or a number; the result has the arrays' broadcast shape and the
+ * dtype of the block's expression. */
 static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv;
   mrb_int argc;
@@ -565,17 +689,18 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   }
 
   gpu_rt_buffer_desc out_desc = {
-    .usage = GPU_RT_BUFFER_STORAGE, .dtype = GPU_RT_DTYPE_FLOAT32, .ndim = plan.ndim,
+    .usage = GPU_RT_BUFFER_STORAGE, .dtype = k->out_dtype, .ndim = plan.ndim,
   };
   memcpy(out_desc.shape, plan.shape, sizeof(out_desc.shape));
   /* The class is looked up, not kept: mruby-gpu-narray owns it. Looked up
    * before the buffer exists, because the lookup can raise and nothing would
    * free the buffer then. */
-  struct RClass *sfloat = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SFloat");
+  struct RClass *klass = dtype_class(mrb, k->out_dtype);
   gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
   /* Wrapped before dispatching: a failed dispatch raises, and the GC can only
    * free what it owns. */
-  mrb_value result = gpu_rt_buffer_wrap(mrb, sfloat, out);
+  mrb_value result = gpu_rt_buffer_wrap(mrb, klass, out);
+  uint32_t per = elements_per_thread(k->out_dtype);
 
   plan.bufs[plan.arrays] = out;
   gpu_rt_dispatch_desc dispatch = {
@@ -583,26 +708,26 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
     .buffers = plan.bufs, .buffer_count = (uint32_t)plan.arrays + 1,
     .push_constants = plan.words,
     .push_constant_size = (uint32_t)plan.nwords * sizeof(uint32_t),
-    .groups = { (uint32_t)((plan.count + 255) / 256) },
+    .groups = { (uint32_t)(((plan.count + per - 1) / per + 255) / 256) },
     .label = "fuse",
   };
   gpu_rt_dispatch(mrb, &dispatch);
   return result;
 }
 
-/* GPU::Kernel.compile_fused(glsl_source, arrays, words) -> GPU::Kernel, for
- * GPU::Fused#specialize. */
+/* GPU::Kernel.compile_fused(glsl_source, arrays, words, out_dtype) ->
+ * GPU::Kernel, for GPU::Fused#specialize. */
 static mrb_value kernel_s_compile_fused(mrb_state *mrb, mrb_value self) {
   const char *src;
-  mrb_int src_len, arrays, words;
-  mrb_get_args(mrb, "sii", &src, &src_len, &arrays, &words);
+  mrb_int src_len, arrays, words, out_dtype = 0;
+  mrb_get_args(mrb, "sii|i", &src, &src_len, &arrays, &words, &out_dtype);
   if (arrays < 1 || arrays > FUSE_MAX_ARGS || words < 1 || words > FUSE_MAX_WORDS) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR,
       "a fused kernel takes 1 to %d arrays and 1 to %d words of push constants, got %i and %i",
       FUSE_MAX_ARGS, FUSE_MAX_WORDS, arrays, words);
   }
   return compile_kernel(mrb, mrb_class_ptr(self), src, src_len,
-                        (int)arrays, REDUCE_NONE, (int)words, 1);
+                        (int)arrays, REDUCE_NONE, (int)words, 1, 0, out_dtype, 0);
 }
 
 void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
@@ -615,9 +740,9 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
 
   struct RClass *kernel = mrb_define_class_under(mrb, gpu, "Kernel", mrb->object_class);
   MRB_SET_INSTANCE_TT(kernel, MRB_TT_CDATA);
-  mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_REQ(3));
+  mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_ARG(3, 3));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
-  mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_REQ(3));
+  mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));
 
   /* The rest of GPU::Fused is in mrblib/gpu_kernel.rb. */
   struct RClass *fused = mrb_define_class_under(mrb, gpu, "Fused", mrb->object_class);
