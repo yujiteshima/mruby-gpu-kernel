@@ -200,6 +200,17 @@ static mrb_value kernel_s_compile(mrb_state *mrb, mrb_value self) {
                         (int)inputs, (int)reduce, 1, 0);
 }
 
+/* Append a shape, as "[2, 3]", to a message. */
+static void cat_shape(mrb_state *mrb, mrb_value str, const uint32_t *shape, uint32_t ndim) {
+  char num[16];
+  mrb_str_cat_lit(mrb, str, "[");
+  for (uint32_t d = 0; d < ndim; d++) {
+    snprintf(num, sizeof(num), d ? ", %u" : "%u", (unsigned)shape[d]);
+    mrb_str_cat_cstr(mrb, str, num);
+  }
+  mrb_str_cat_lit(mrb, str, "]");
+}
+
 /* kernel.call(a [, b]) -> GPU::NArray for an element-wise kernel, or the
  * reduced Float for a reduction. */
 static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
@@ -232,9 +243,22 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     }
     len[i] = (uint32_t)(gpu_rt_buffer_size(mrb, in[i]) / sizeof(float));
   }
-  if (k->inputs == 2 && len[0] != len[1]) {
-    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE), "shape mismatch: %i vs %i",
-               (mrb_int)len[0], (mrb_int)len[1]);
+  /* Two arrays must have one shape: [2, 3] with [3, 2] is an error although
+   * the element counts agree. Broadcasting is GPU.fuse's. */
+  if (k->inputs == 2) {
+    uint32_t nd[2], sh[2][GPU_RT_MAX_DIMS];
+    for (int i = 0; i < 2; i++) {
+      nd[i] = gpu_rt_buffer_ndim(mrb, in[i]);
+      gpu_rt_buffer_shape(mrb, in[i], sh[i]);
+    }
+    if (nd[0] != nd[1] || memcmp(sh[0], sh[1], sizeof(sh[0])) != 0) {
+      mrb_value msg = mrb_str_new_lit(mrb, "shape mismatch: ");
+      cat_shape(mrb, msg, sh[0], nd[0]);
+      mrb_str_cat_lit(mrb, msg, " vs ");
+      cat_shape(mrb, msg, sh[1], nd[1]);
+      mrb_str_cat_lit(mrb, msg, " (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)");
+      mrb_exc_raise(mrb, mrb_exc_new_str(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE), msg));
+    }
   }
 
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
@@ -336,16 +360,6 @@ typedef struct {
   uint32_t words[FUSE_MAX_WORDS];
   int nwords;
 } FusePlan;
-
-static void cat_shape(mrb_state *mrb, mrb_value str, const uint32_t *shape, uint32_t ndim) {
-  char num[16];
-  mrb_str_cat_lit(mrb, str, "[");
-  for (uint32_t d = 0; d < ndim; d++) {
-    snprintf(num, sizeof(num), d ? ", %u" : "%u", (unsigned)shape[d]);
-    mrb_str_cat_cstr(mrb, str, num);
-  }
-  mrb_str_cat_lit(mrb, str, "]");
-}
 
 /* Fill `plan` from the arguments of a call. Raises for arguments that are not
  * arrays or numbers, and for shapes that do not broadcast. Allocates only to

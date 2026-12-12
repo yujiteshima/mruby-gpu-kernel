@@ -239,7 +239,7 @@ parameters stand for:
 
 | | `a.map { }`, `a.map2(b) { }`, `GPU.kernel { }` | `GPU.fuse { }` |
 |---|---|---|
-| Inputs | one or two arrays with the same number of elements | any number of arrays and numbers |
+| Inputs | one or two arrays of one shape | any number of arrays and numbers |
 | Shapes | the result has the first array's shape | broadcast by NumPy's rules |
 | Reductions | `reduce: :sum`, `:min`, `:max` | none |
 | The block is traced | on every `map`; once for a kept `GPU.kernel` | once, by `GPU.fuse` |
@@ -273,8 +273,9 @@ One output. `map` and `GPU.kernel` take at most two inputs and do not broadcast;
 data, and no indexing into neighbouring elements. A shader that fails to compile raises
 `GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
 every failure of the device or the driver; the classes are mruby-gpu-runtime's.
-Two arrays of different sizes in `map2`, and shapes that do not broadcast in
-`GPU.fuse`, raise `GPU::ShapeError`, which is an `ArgumentError`.
+Two arrays of different shapes in `map2` or a two-input `GPU.kernel` (`[2, 3]` with
+`[3, 2]` too), and shapes that do not broadcast in `GPU.fuse`, raise `GPU::ShapeError`,
+which is an `ArgumentError`.
 
 ## Requirements
 
@@ -339,7 +340,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M5 GPU via MoltenVK, Vulkan 1.1: 58/58 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 129/129 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License
