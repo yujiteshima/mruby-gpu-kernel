@@ -346,7 +346,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 148/148 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 153/153 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License
