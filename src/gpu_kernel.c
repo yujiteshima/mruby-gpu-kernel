@@ -426,8 +426,8 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
  *
  * When some argument is not float32, a third part gives each argument's
  * dtype: f, b, w or i for float32, uint8, uint16 and int32 ("0:es:bi"). A
- * number is `i`, an int in the shader, when it is an Integer and some array
- * is an integer array, and `f`, a float, otherwise.
+ * number is `i`, an int in the shader, when it is an Integer, and `f`, a
+ * float, when it is a Float.
  *
  * <rank> is the result's number of dimensions when some argument is `b` or
  * the block reads index(d), and 0 otherwise, because only they need the
@@ -576,17 +576,19 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *argv, mrb
     if (gpu_rt_buffer_count(mrb, buf[i]) != plan->count) { kind[i] = 'b'; coords = TRUE; }
   }
 
-  /* Among integer arrays an Integer is an int in the shader, so that
-   * integer arithmetic stays exact; among floats alone it is a float. */
+  /* An Integer is an int in the shader, whatever the arrays are: there it is
+   * a number without a dtype, like an Integer written in the block. */
   mrb_bool typed = int_arrays;
   for (mrb_int i = 0; i < argc; i++) {
-    if (kind[i] != 's' || !integer[i] || !int_arrays) continue;
+    if (kind[i] != 's' || !integer[i]) continue;
     if (ival[i] < INT32_MIN || ival[i] > INT32_MAX) {
       mrb_raisef(mrb, E_RANGE_ERROR,
-        "GPU.fuse: argument %i, %i, does not fit in the 32 bits a kernel computes integers in",
+        "GPU.fuse: argument %i, %i, does not fit in the 32 bits a kernel computes integers in; "
+        "pass it as a Float",
         i + 1, ival[i]);
     }
     letter[i] = 'i';
+    typed = TRUE;
   }
 
   int len = snprintf(plan->sig, sizeof(plan->sig), "%u:", coords ? (unsigned)rank : 0u);

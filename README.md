@@ -178,16 +178,31 @@ promotion rules, applied at each operation:
 | numbers alone (`7`, `index`, `row * 10 + col`) | the first array's dtype |
 
 An Integer, an Integer argument of `GPU.fuse`, `index`, `row`, `col` and the round `i`
-of `iterate` are numbers without a dtype. One takes the dtype of what it meets: `x + 1`
-is an integer addition for an integer `x` and a float addition for a float `x`. Where
-only such numbers meet (`7 / 2`, `index < 5`, a whole block), they are floats if the
-first array is a `GPU::SFloat` and integers otherwise. So over `GPU::SFloat` arrays
-everything is a float, as it was before this gem had other dtypes, and
-`where(x > 0, 7, 0) / 2` is 3.5 there and 3 over an integer array.
+of `iterate` are numbers without a dtype. There are two rules for them.
+
+1. **One such number takes the dtype of what it meets.** `x + 1` is an integer addition
+   for an integer `x` and a float addition for a float `x`; `int32(x) / 2` is an integer
+   division, also in a block over `GPU::SFloat`.
+2. **An operation on such numbers alone is computed in the first array's kind**: in
+   floats if the first array is a `GPU::SFloat`, in 32-bit integers otherwise, wherever
+   the operation stands. Its result is again a number without a dtype. This covers
+   `index / 2`, `row * 10 + col`, `index < 5`, a `where` between two Integers, and a
+   whole block.
+
+So `where(x > 0, 7, 0) / 2` is 3.5 over a `GPU::SFloat` and 3 over an integer array, and
+`x * 0.5 + col / 2` over a `GPU::UInt8` divides integers although the sum is a float.
+Over `GPU::SFloat` arrays everything is a float, as it was before this gem had other
+dtypes. The one place where the two kinds meet there is an integer made by a cast:
+`int32(x) + index / 2` divides floats, and the integer addition takes the quotient as
+`int32()` would, truncated. Write `float(index) / 2` or `int32(index) / 2` to say which
+division you mean wherever the first array's kind is not what you want.
 
 **Integer arithmetic** is mruby-gpu-narray's. The shader computes in 32-bit signed
 integers and the store keeps the low bits, so `+`, `-` and `*` wrap around; `/` rounds
-toward negative infinity, like Ruby's `Integer#/`, and `x / 0` is 0. Because a block is
+toward negative infinity, like Ruby's `Integer#/`, and `x / 0` is 0. The generated GLSL
+does this arithmetic on `uint`s (`int(uint(x) + uint(y))`): GLSL's `int` wraps too, but
+Metal, which MoltenVK compiles the shader to, takes a signed overflow for undefined and
+optimises on it, so that `x + 1 > x` was always true on a Mac. Because a block is
 one shader, the values in the middle of it have 32 bits and only the result wraps:
 `(x + y) / 2` over two `UInt8` arrays does not overflow. Write `uint8(x + y) / 2` to
 wrap in the middle, as NumPy would. An Integer among integers must fit in 32 bits
@@ -242,9 +257,13 @@ is mruby-gpu-narray's `NoMethodError`): its
 buffer is float32 with a last dimension of 2, so as a float32 array its real and
 imaginary parts would be separate elements. Take `#real` or `#magnitude` first.
 
-**Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` convert each
-element's value to a float and return a Float, also for integer arrays. `a.sum` without
-a block is mruby-gpu-narray's, and exact.
+**Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` compute the
+block's value for each element as `map` would, convert it to a float and sum the floats;
+they return a Float, also for integer arrays. So an integer block still wraps at 32 bits
+before the sum: `a.sum { |x| x * x }` over a `GPU::Int32` holding 65536 adds 0. Write
+`a.sum { |x| float(x) * float(x) }` for the product as a float. `a.dot(b)` is written
+that way (`float(x) * float(y)`), so the dot product of integer arrays does not wrap; it
+has float32's precision. `a.sum` without a block is mruby-gpu-narray's, and exact.
 
 **The element's index** comes from three methods of the block's context:
 
@@ -351,8 +370,14 @@ that builds it.
 
 **Dtypes.** The arrays are `GPU::SFloat`, `GPU::UInt8`, `GPU::UInt16` or `GPU::Int32`,
 in any mix, and the result has the dtype of the block's expression, as in "Dtypes and
-the element's index". An Integer argument is a float among `GPU::SFloat` arrays, and an
-integer in the shader as soon as one array is an integer array. A `GPU::SComplex`, and
+the element's index". A number passed as an argument is what the same number written in the
+block would be: a Float is a float, and an Integer is a number without a dtype (see
+there), whatever the arrays are. So `GPU.fuse { |x, s| int32(x) / s }.call(a, 2)` is the
+integer division that `int32(x) / 2` is, and `.call(a, 2.0)` a float division. An
+Integer argument must fit in 32 bits (`RangeError`); pass a larger one as a Float. The
+shader takes an Integer as an `int` push constant and a Float as a `float`, so calls
+with `2` and with `2.0` in one place are two kernels of the fused object (signatures
+`"0:es:fi"` and `"0:es"`). A `GPU::SComplex`, and
 an argument that is neither an array nor a number, raise `TypeError`.
 
 **How it relates to `map` and `GPU.kernel`.** All three trace the block with the same
@@ -464,7 +489,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 247/247 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 313/313 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License

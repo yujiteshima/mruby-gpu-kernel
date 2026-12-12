@@ -50,7 +50,9 @@ module GPU
         raise TypeError,
               "a GPU kernel expression takes Numeric or Expr, got #{value.class}"
       end
-      new(:const, [value])   # an Integer stays one: see Codegen
+      # An Integer stays one (see Codegen); any other number is a float.
+      value = value.to_f unless value.is_a?(Integer) || value.is_a?(Float)
+      new(:const, [value])
     end
 
     # wrap, then insist on a float-typed node. `what` names the operation for
@@ -146,6 +148,32 @@ module GPU
       end
     end
     alias to_s inspect
+
+    # A string that two trees share only if they are the same expression. It
+    # is what compiled kernels are cached by. #inspect is not enough: it shows
+    # every loop's variables as acc and i. And the GLSL is not enough either:
+    # x * 2 and float(x) * 2 print the same shader for a GPU::SFloat, and
+    # different ones for a GPU::UInt8.
+    def key(ids = {})
+      case @op
+      when :var    then @args[0]
+      when :const  then @args[0].is_a?(Integer) ? @args[0].to_s : Expr.literal(@args[0])
+      when :bconst then @args[0].to_s
+      when :acc    then "acc##{ids[object_id]}"
+      when :idx    then "i##{ids[object_id]}"
+      when :index  then "index(#{@args[0]})"
+      when :cast   then "(#{@args[0]} #{@args[1].key(ids)})"
+      when :loop
+        return "(loop##{ids[object_id]})" if ids[object_id]   # the same loop, used again
+        init, count, acc, idx, body = @args
+        n = ids.size
+        ids[object_id] = n
+        ids[acc.object_id] = n
+        ids[idx.object_id] = n
+        "(iterate##{n} #{init.key(ids)} #{count} #{body.key(ids)})"
+      else "(#{@op} #{@args.map { |a| a.key(ids) }.join(' ')})"
+      end
+    end
   end
 
   # Expression tree -> GLSL. An expression may need statements ahead of it (a
@@ -185,15 +213,26 @@ module GPU
     # mruby-gpu-narray (shader/elementwise.comp): integer division rounds
     # toward negative infinity and x / 0 is 0; a float becomes an integer by
     # truncating toward zero and saturating, and NaN becomes 0.
+    #
+    # Integer arithmetic is done on uints, here and in #emit_as. GLSL's ints
+    # wrap around, but Metal, which MoltenVK compiles to, treats an overflow
+    # of a signed integer as undefined and optimises on that: x + 1 > x became
+    # true, and -2147483648 / 2 was off by one. Unsigned arithmetic wraps
+    # everywhere, and has the same bits.
+    #
+    # floor_div never divides by zero, not even on a path whose result is
+    # thrown away. With an early `if (y == 0) return 0;` the division still
+    # ran once the function was inlined and flattened, and Metal, for which a
+    # division by zero is undefined too, then took y for non-zero:
+    # x / uint16(127 / (y * 0)) came out as x / 65535.
     HELPERS = {
       floor_div: <<~GLSL,
         int floor_div(int x, int y) {
-            if (y == 0) { return 0; }
-            uint ux = x < 0 ? uint(-x) : uint(x);
-            uint uy = y < 0 ? uint(-y) : uint(y);
-            uint uq = ux / uy;
-            if ((x < 0) == (y < 0)) { return int(uq); }
-            return -int(uq) - (uq * uy != ux ? 1 : 0);
+            uint ux = x < 0 ? 0u - uint(x) : uint(x);
+            uint uy = y < 0 ? 0u - uint(y) : uint(y);
+            uint uq = ux / max(uy, 1u);
+            uint q = (x < 0) == (y < 0) ? uq : 0u - uq - (uq * uy != ux ? 1u : 0u);
+            return y == 0 ? 0 : int(q);
         }
       GLSL
       saturate: <<~GLSL
@@ -260,15 +299,35 @@ module GPU
       @types[e.object_id] ||= type_of(e)
     end
 
+    # A single number without a dtype: it takes the type of what it meets.
+    # An operation on such numbers does not; see #computed_as.
+    WEAK_LEAVES = [:const, :var, :idx, :index, :acc].freeze
+
+    # What `e` is computed in, :int or :float, when its user wants `want`.
+    # A node with a dtype is computed in it. A single weak number is computed
+    # as what its user wants. An operation on weak numbers alone (7 / 2,
+    # row * 10 + col, a where between two Integers) is computed in the first
+    # array's type whoever uses it, and converted afterwards: so 7 / 2 is 3
+    # over an integer array and 3.5 over a GPU::SFloat, in any place.
+    def computed_as(e, want = nil)
+      as = Codegen.glsl(type(e))
+      return as if as
+      WEAK_LEAVES.include?(e.op) ? (want || @default) : @default
+    end
+
     # The GLSL for `e`, as an int or a float when `want` says so.
     def expr(e, want = nil)
       t = type(e)
       return condition(e) if t == :bool
-      as = Codegen.glsl(t) || want || @default
+      as = computed_as(e, want)
       s, have = emit_as(e, as)
       want ||= as
       return s if have == want
-      "#{want}(#{s})"
+      return "float(#{s})" if want == :float
+      # An operation on numbers without a dtype, computed in floats over a
+      # GPU::SFloat and used among integers: converted as int32() converts.
+      need(:saturate)
+      "saturate(#{s}, #{SATURATE[:i32].join(', ')})"
     end
 
     private
@@ -353,9 +412,17 @@ module GPU
           raise(ArgumentError, "a loop variable was used outside its iterate block"),
          @acc_class[e.object_id]]
       when :index then ["#{as}(#{coordinate(e.args[0])})", as]
-      when :neg   then ["(-#{expr(e.args[0], as)})", as]
+      when :neg
+        s = expr(e.args[0], as)
+        return ["int(0u - uint(#{s}))", as] if as == :int
+        # "--7.0" would be GLSL's decrement.
+        [s.start_with?("-") ? "(-(#{s}))" : "(-#{s})", as]
       when :+, :-, :*
-        ["(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})", as]
+        if as == :int
+          ["int(uint(#{expr(e.args[0], as)}) #{e.op} uint(#{expr(e.args[1], as)}))", as]
+        else
+          ["(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})", as]
+        end
       when :/
         if as == :int
           need(:floor_div)
@@ -400,7 +467,7 @@ module GPU
     # float(e), int32(e), uint8(e), uint16(e).
     def cast(to, e)
       return expr(e, :float) if to == :f32
-      if Codegen.glsl(type(e)) == :float
+      if computed_as(e, :int) == :float
         need(:saturate)
         return "saturate(#{expr(e, :float)}, #{SATURATE[to].join(', ')})"
       end
@@ -787,12 +854,15 @@ module GPU
     end
   end
 
-  # The compiled kernel for a traced tree and the dtypes of its inputs.
-  # Identical source is compiled once.
+  # The compiled kernel for a traced tree and the dtypes of its inputs. The
+  # same expression for the same dtypes is compiled once. The cache is keyed
+  # by the tree, not by the GLSL: a kernel keeps its tree to compile itself
+  # for other dtypes (Kernel#variant), and two blocks that print the same
+  # GLSL for these dtypes can print different GLSL for others.
   def self.kernel_for(tree, inputs, reduce, codes)
-    source, out_type, shape = Kernel.build(tree, inputs, reduce, codes.map { |c| TYPES[c] })
     @kernel_cache ||= {}
-    @kernel_cache[source] ||= begin
+    @kernel_cache["#{codes.join(',')}|#{inputs}|#{reduce}|#{tree.key}"] ||= begin
+      source, out_type, shape = Kernel.build(tree, inputs, reduce, codes.map { |c| TYPES[c] })
       k = Kernel.compile(source, inputs, reduce ? Kernel::REDUCE[reduce][2] : 0,
                          codes[0] | ((codes[1] || 0) << 2), TYPES.index(out_type), shape ? 1 : 0)
       k.instance_variable_set(:@inputs, inputs)
@@ -930,8 +1000,8 @@ module GPU
     #
     # The third part gives each argument's dtype (f, b, w, i for float32,
     # uint8, uint16, int32) and is left out when every one is f. A number is
-    # f when it is passed as a float and i when it is passed as an int, which
-    # it is when it is an Integer and some array is an integer array.
+    # f when it is a Float and i when it is an Integer. An Integer argument
+    # is a number without a dtype, exactly as an Integer written in the block.
     def self.parse(signature)
       rank, kinds, dtypes = signature.split(":")
       kinds = (0...kinds.size).map { |i| kinds[i] }
@@ -1095,7 +1165,9 @@ module GPU
     end
 
     def self.dot_kernel
-      @dot_kernel ||= GPU.kernel(arity: 2, reduce: :sum) { |x, y| x * y }
+      # float() first: the product of two integers would wrap at 32 bits
+      # before it is summed.
+      @dot_kernel ||= GPU.kernel(arity: 2, reduce: :sum) { |x, y| float(x) * float(y) }
     end
   end
 end
