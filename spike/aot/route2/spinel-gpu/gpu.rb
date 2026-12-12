@@ -2,8 +2,15 @@
 # written for Spinel on top of native/gpu_sp.c (the flat API over
 # mruby-gpu-runtime's own Vulkan core).
 #
-# One dimension and float32 only. Arithmetic goes through traced kernels
-# instead of the narray gem's own shaders, to keep the spike small.
+# Float32 only. Arithmetic goes through traced kernels instead of the narray
+# gem's own shaders, to keep the spike small.
+#
+# From the prototype of 2026-12-12 (~/work/mruby/spinel-gpu-spike), with what
+# the ahead-of-time spike needs added: an array has a shape (reshape), there
+# is GPU.fftfreq, and GPU::Fused#call and #signature, which are C in the gem,
+# are here in Ruby. A fused kernel's SPIR-V comes from the table that the
+# build step linked into the program when its GLSL is there, and from
+# glslangValidator otherwise.
 #
 # The gems' Ruby halves (mrblib/gpu_narray.rb, mrblib/gpu_kernel.rb) are
 # loaded after this file, unchanged.
@@ -34,6 +41,14 @@ module GPU
     ffi_func :gsp_pipeline_from_file, [:str, :long, :long, :str], :ptr
     ffi_func :gsp_dispatch,           [:ptr, :ptr, :ptr, :ptr, :long, :long, :str], :long
     ffi_func :gsp_sync,               [], :long
+    ffi_func :gsp_buffer_save,        [:ptr, :str], :long
+    ffi_func :gsp_aot_count,          [], :long
+    ffi_func :gsp_pipeline_precompiled, [:str, :long, :long, :str], :ptr
+    ffi_func :gsp_fuse_begin,         [], :void
+    ffi_func :gsp_fuse_buffer,        [:ptr], :void
+    ffi_func :gsp_fuse_word,          [:long], :void
+    ffi_func :gsp_fuse_float,         [:double], :void
+    ffi_func :gsp_fuse_dispatch,      [:ptr, :long, :str], :long
     ffi_func :gsp_pending,            [], :long
   end
 
@@ -101,12 +116,38 @@ module GPU
 
     def initialize(count)
       @size = count
+      @shape = [count]
+      @base = nil
       @buffer = Native.gsp_buffer_new(count)
       GPU.raise_last if @buffer == nil
       # The collector frees the GPU memory with the object. The runtime keeps
       # a buffer that a recorded dispatch still uses until the batch has run.
       buffer = @buffer
       ObjectSpace.define_finalizer(self, proc { Native.gsp_buffer_free(buffer) })
+    end
+
+    # The same elements under another shape. The copy holds the array it came
+    # from, which owns the GPU memory.
+    def reshape(*dims)
+      count = 1
+      dims.each { |d| count *= d }
+      unless count == @size
+        raise ShapeError, "cannot reshape #{@size} elements to #{dims.inspect}"
+      end
+      view = dup
+      view.become_view(self, dims)
+      view
+    end
+
+    def become_view(base, dims)
+      @base = base
+      @shape = dims
+    end
+
+    # The raw float32 bytes, to a file.
+    def save(path)
+      GPU.raise_last if Native.gsp_buffer_save(@buffer, path) != 0
+      self
     end
 
     def buffer
@@ -119,11 +160,11 @@ module GPU
     alias length size
 
     def ndim
-      1
+      @shape.size
     end
 
     def shape
-      [@size]
+      @shape
     end
 
     def store(values)
@@ -210,11 +251,75 @@ module GPU
     end
   end
 
+  # numpy.fft.fftfreq(n): 0, 1/n, ..., then the negative frequencies. In the
+  # gems this is mruby-gpu-narray's, in C.
+  def self.fftfreq(n)
+    values = Array.new(n, 0.0)
+    n.times { |i| values[i] = (i < (n + 1) / 2 ? i : i - n).to_f / n }
+    SFloat.cast(values)
+  end
+
+  # How many kernels the build step linked into this program.
+  def self.precompiled_count
+    Native.gsp_aot_count
+  end
+
   class Kernel
-    def self.compile(source, inputs, reduce_code)
+    # The dtype arguments are the gem's; this spike has float32 alone.
+    def self.compile(source, inputs, reduce_code, in_dtypes = 0, out_dtype = 0, shape = 0)
       kernel = new
       kernel.build(source, inputs, reduce_code)
       kernel
+    end
+
+    # A kernel for GPU.fuse: `arrays` inputs and `words` 32-bit words of push
+    # constants. The SPIR-V is the one the build step made for exactly this
+    # GLSL, if there is one; otherwise the GLSL is compiled now.
+    def self.compile_fused(source, arrays, words, out_code = 0)
+      kernel = new
+      kernel.build_fused(source, arrays, words)
+      kernel
+    end
+
+    # The gem's entry point for SPIR-V that GPU.precompile named. Spinel checks
+    # that every method the gem's Ruby calls exists, so it is here; the table
+    # of a Spinel program is C, and compile_fused already looks there.
+    def self.load_fused(source, spirv, arrays, words, out_code = 0)
+      compile_fused(source, arrays, words, out_code)
+    end
+
+    def build_fused(source, arrays, words)
+      @glsl = source
+      @arrays = arrays
+      @words = words
+      @reduce_code = 0
+      @precompiled = true
+      @pipeline = Native.gsp_pipeline_precompiled(source, arrays + 1, words * 4, "fuse")
+      if @pipeline == nil
+        GPU.raise_last unless Native.gsp_last_error_class == "NotPrecompiled"
+        @precompiled = false
+        spirv = GPU.glsl_to_spirv(source)
+        @pipeline = Native.gsp_pipeline_from_file(spirv, arrays + 1, words * 4, "fuse")
+        File.delete(spirv)
+        GPU.raise_last if @pipeline == nil
+      end
+    end
+
+    # Whether the SPIR-V came from the build step.
+    def precompiled?
+      @precompiled
+    end
+
+    def pipeline
+      @pipeline
+    end
+
+    def arrays
+      @arrays
+    end
+
+    def words
+      @words
     end
 
     def build(source, inputs, reduce_code)
@@ -271,3 +376,121 @@ end
 # mruby-gpu-kernel/mrblib.
 require "gpu/narray"
 require "gpu/kernel"
+
+module GPU
+  # GPU::Fused#signature and #call: fuse_plan and fused_call of the gem's
+  # src/gpu_kernel.c, in Ruby. Float32 arrays, Floats and Integers.
+  class Fused
+    # [signature, the result's shape, the words before the scalars]
+    def plan(args)
+      unless args.size == @arity
+        raise ArgumentError,
+              "this fused expression takes #{@arity} argument(s), got #{args.size}"
+      end
+      rank = 0
+      arrays = 0
+      args.each do |a|
+        if a.is_a?(NArray)
+          arrays += 1
+          rank = a.ndim if a.ndim > rank
+        end
+      end
+      if arrays == 0
+        raise ArgumentError, "GPU.fuse needs at least one array among its arguments"
+      end
+
+      # NumPy's rule: line the shapes up at the innermost dimension.
+      result = Array.new(rank, 1)
+      args.each do |a|
+        next unless a.is_a?(NArray)
+        shape = a.shape
+        shape.size.times do |j|
+          d = rank - shape.size + j
+          want = shape[j]
+          next if want == result[d] || want == 1
+          unless result[d] == 1
+            raise ShapeError, "GPU.fuse: shapes do not broadcast"
+          end
+          result[d] = want
+        end
+      end
+      count = 1
+      result.each { |e| count *= e }
+
+      coords = @coords ? true : false
+      kinds = ""
+      letters = ""
+      typed = false
+      args.each do |a|
+        if a.is_a?(NArray)
+          if a.size == count
+            kinds += "e"
+          else
+            kinds += "b"
+            coords = true
+          end
+          letters += "f"
+        elsif a.is_a?(Integer)
+          kinds += "s"
+          letters += "i"
+          typed = true
+        else
+          kinds += "s"
+          letters += "f"
+        end
+      end
+      signature = "#{coords ? rank : 0}:#{kinds}"
+      signature += ":#{letters}" if typed
+
+      words = [count]
+      if coords
+        (1...rank).each { |d| words << result[d] }
+        args.each_with_index do |a, i|
+          next unless a.is_a?(NArray) && kinds[i] == "b"
+          shape = a.shape
+          lead = rank - shape.size
+          rank.times do |d|
+            stride = 0
+            if d >= lead && shape[d - lead] != 1
+              stride = 1
+              ((d - lead + 1)...shape.size).each { |j| stride *= shape[j] }
+            end
+            words << stride
+          end
+        end
+      end
+      [signature, result, words]
+    end
+
+    def signature(*args)
+      plan(args)[0]
+    end
+
+    def call(*args)
+      signature, shape, words = plan(args)
+      kernel = @kernels[signature] || specialize(signature)
+      count = words[0]
+      out = SFloat.new(count)
+      Native.gsp_fuse_begin
+      args.each { |a| Native.gsp_fuse_buffer(a.buffer) if a.is_a?(NArray) }
+      Native.gsp_fuse_buffer(out.buffer)
+      words.each { |w| Native.gsp_fuse_word(w) }
+      args.each do |a|
+        if a.is_a?(Integer)
+          Native.gsp_fuse_word(a)
+        elsif a.is_a?(Float)
+          Native.gsp_fuse_float(a)
+        end
+      end
+      GPU.raise_last if Native.gsp_fuse_dispatch(kernel.pipeline, count, "fuse") != 0
+      shape.size > 1 ? out.reshape(*shape) : out
+    end
+
+    # Whether the kernel a call with these arguments runs came from the build step.
+    def precompiled?(*args)
+      signature = plan(args)[0]
+      kernel = @kernels[signature] || specialize(signature)
+      kernel.precompiled?
+    end
+  end
+end

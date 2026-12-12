@@ -1,0 +1,7 @@
+[package]
+name = "lowpass"
+version = "0.0.1"
+sources = ["native/*.c"]
+
+[dependencies]
+gpu = { path = "../spinel-gpu" }

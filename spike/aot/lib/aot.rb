@@ -13,7 +13,9 @@
 #   5. emit    The table GLSL -> SPIR-V is written as Ruby (for mruby) and
 #              as C (for a Spinel package).
 #
-# route1/aot_build.rb and route2/aot_build.rb are the command lines.
+# route1/aot_build.rb and route2/aot_build.rb are the command lines. Route 2
+# adds two things: the types that `spinel --emit-types` infers say what an
+# argument is where the source does not, and Spinel can be the tracer.
 
 require "prism"
 require "digest"
@@ -59,10 +61,53 @@ module AOT
 
   # ---- 1. find ----
 
+  # What the gem defines in C, for compiling its Ruby half alone with Spinel,
+  # which wants every method that is called to exist.
+  SPINEL_STUBS = <<~RUBY
+    module GPU
+      class NArray
+        def sum; 0.0; end
+      end
+      class Kernel
+        def self.compile(source, inputs, reduce_code, in_dtypes = 0, out_dtype = 0, shape = 0); new; end
+        def self.compile_fused(source, arrays, words, out_code = 0); new; end
+        def self.load_fused(source, spirv, arrays, words, out_code = 0); new; end
+        def call(*args); 0.0; end
+      end
+    end
+    require "gpu/kernel"
+    module GPU
+      class Fused
+        def signature(*args); "0:" + ("e" * args.size); end
+        def call(*args); 0.0; end
+      end
+    end
+  RUBY
+
+  # The types of `spinel --emit-types`, by place.
+  class SpinelTypes
+    def initialize(json_path)
+      require "json"
+      @records = {}
+      JSON.parse(File.read(json_path))["types"].each do |r|
+        key = [File.basename(r["file"]), r["line"], r["col"], r["end_line"], r["end_col"], r["kind"]]
+        @records[key] = r["rbs"]
+      end
+    end
+
+    # "Float", "GPU::SFloat", "untyped", ... or nil when Spinel typed nothing there.
+    def rbs(path, node)
+      l = node.location
+      @records[[File.basename(path), l.start_line, l.start_column, l.end_line, l.end_column,
+                node.class.name.split("::").last]]
+    end
+  end
+
   class Finder
-    def initialize(path, vocabulary)
+    def initialize(path, vocabulary, types = nil)
       @path = path
       @vocabulary = vocabulary
+      @types = types
       @result = Prism.parse_file(path)
       unless @result.success?
         raise ArgumentError, "#{path}: #{@result.errors.map(&:message).join('; ')}"
@@ -223,15 +268,29 @@ module AOT
       when Prism::IntegerNode
         arg.kind, arg.dtype, arg.note = :scalar, "i", "an Integer #{how}"
       else
+        rbs = @types && @types.rbs(@path, node)
+        if rbs == "Float" || rbs == "Integer"
+          arg.kind, arg.dtype = :scalar, rbs == "Float" ? "f" : "i"
+          arg.note = "#{rbs == 'Float' ? 'a Float' : 'an Integer'}, by Spinel's types"
+          return arg
+        end
         arg.shape = shape_of(node)
         arg.dtype = dtype_of(node)
-        arg.kind = :array if arg.shape || arg.dtype
+        arg.kind = :array if arg.shape || arg.dtype || (rbs && rbs.start_with?("GPU::"))
         notes = []
         notes << (arg.shape ? "shape #{arg.shape.inspect} from reshape" : "shape unknown")
-        notes << (arg.dtype ? "dtype from where the array is made" : "dtype unknown")
+        notes << (arg.dtype ? "dtype #{arg.dtype} from #{@dtype_from}" : "dtype unknown")
+        notes << "Spinel's type: #{rbs}" if rbs
+        notes << "a number or an array: unknown" unless arg.kind
         arg.note = notes.join(", ")
       end
       arg
+    end
+
+    # "f" when Spinel's type for the expression is one of the array classes.
+    def typed_dtype(node)
+      rbs = @types && @types.rbs(@path, node)
+      rbs && rbs.start_with?("GPU::") ? DTYPE_LETTER[rbs.sub("GPU::", "").to_sym] : nil
     end
 
     # The value of an expression, through locals that are written once.
@@ -252,6 +311,11 @@ module AOT
     # "f" for an array that comes from GPU.fftfreq or from GPU::SFloat, through
     # the methods that keep the dtype.
     def dtype_of(node, depth = 0)
+      if (letter = typed_dtype(node))
+        @dtype_from = "Spinel's type"
+        return letter
+      end
+      @dtype_from = "where the array is made"
       node = resolve(node)
       return nil unless node.is_a?(Prism::CallNode) && depth < 8
       receiver = node.receiver
@@ -296,15 +360,17 @@ module AOT
   end
 
   # Every signature a call could have, given what is known of its arguments.
-  # An argument of unknown kind is taken for an array; an unknown dtype is
-  # each of `dtypes`.
+  # An argument of unknown kind is an array or a number (a Float or an
+  # Integer); an unknown dtype is each of `dtypes`.
   def self.candidates(args, reads_shape, max_rank: 2, dtypes: ["f"])
     per_arg = args.map do |a|
       if a.kind == :scalar
         [["s", a.dtype]]
       else
         letters = a.dtype ? [a.dtype] : dtypes
-        %w[e b].product(letters)
+        options = %w[e b].product(letters)
+        options += [%w[s f], %w[s i]] unless a.kind
+        options
       end
     end
     list = []
@@ -337,11 +403,12 @@ module AOT
 
   # Blocks of the programs, with the signatures of their calls filled in.
   # `given` is a list of signatures that replaces what the tool works out.
-  def self.find(paths, given: nil, max_rank: 2, dtypes: ["f"])
+  # `types` is a SpinelTypes, for route 2.
+  def self.find(paths, given: nil, max_rank: 2, dtypes: ["f"], types: nil)
     words = vocabulary
     id = 0
     paths.flat_map do |path|
-      Finder.new(path, words).blocks.each do |b|
+      Finder.new(path, words, types).blocks.each do |b|
         b.id = id
         id += 1
         if b.calls.empty? && b.arity && !b.refused
@@ -394,14 +461,21 @@ module AOT
     lines.join("\n") + "\n"
   end
 
-  # tracer: "cruby", or the path of an mruby that has mruby-gpu-kernel.
-  def self.trace(blocks, tracer: "cruby", log: $stderr)
+  # tracer: "cruby"; "spinel", which compiles the trace with the spinel on
+  # PATH and runs it (`include` is then the directory that has gpu/kernel.rb);
+  # or the path of an mruby that has mruby-gpu-kernel.
+  def self.trace(blocks, tracer: "cruby", include: nil, log: $stderr)
     script = trace_script(blocks)
     out = Dir.mktmpdir("aot-trace") do |dir|
       path = File.join(dir, "trace.rb")
       if tracer == "cruby"
         File.write(path, "#{STUBS}\nload #{MRBLIB.inspect}\n#{script}")
         run(["ruby", path])
+      elsif tracer == "spinel"
+        File.write(path, "#{SPINEL_STUBS}\n#{script}")
+        binary = File.join(dir, "trace")
+        run(["spinel", "-I", include, path, "-o", binary])
+        run([binary])
       else
         File.write(path, script)
         run([tracer, path])

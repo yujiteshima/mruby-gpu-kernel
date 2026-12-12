@@ -1,0 +1,5 @@
+/build/
+/native/precompiled.c
+/aot_out/
+*.f32
+spin.lock

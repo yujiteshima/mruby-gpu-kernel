@@ -305,6 +305,103 @@ long gsp_dispatch(void *pipe, void *b0, void *b1, void *b2, long nbuf, long n, c
   return 0;
 }
 
+/* ---- 4. what the ahead-of-time spike adds ---- */
+
+/* The table the build step generates (spike/aot/lib/aot.rb, emit_c) defines
+ * these two in the program's own native/precompiled.c. A program without one
+ * gets these: no kernels. */
+__attribute__((weak)) long gpu_aot_count(void) { return 0; }
+__attribute__((weak)) const uint32_t *gpu_aot_find(const char *glsl, size_t *size) {
+  (void)glsl; (void)size;
+  return NULL;
+}
+
+long gsp_aot_count(void) { return gpu_aot_count(); }
+
+/* A compute pipeline for a GLSL source whose SPIR-V the build step made.
+ * NULL with the class "NotPrecompiled" when the source is not in the table:
+ * the caller compiles it then. */
+void *gsp_pipeline_precompiled(const char *glsl, long storage_buffers, long push_bytes,
+                               const char *label) {
+  size_t size = 0;
+  /* GPU_AOT_IGNORE=1 leaves the table unused, to time the run-time compile
+   * with the same binary. */
+  const char *ignore = getenv("GPU_AOT_IGNORE");
+  const uint32_t *code = ignore && *ignore ? NULL : gpu_aot_find(glsl, &size);
+  if (!code) {
+    snprintf(g_mrb.err_class, sizeof(g_mrb.err_class), "NotPrecompiled");
+    snprintf(g_mrb.err_message, sizeof(g_mrb.err_message), "not compiled at build time");
+    return NULL;
+  }
+  GSP_ENTER(NULL);
+  gpu_rt_layout layout = { .storage_buffers = (uint32_t)storage_buffers,
+                           .push_constant_size = (uint32_t)push_bytes };
+  gpu_rt_error err;
+  gpu_rt_pipeline *pipe = gpu_rt_pipeline_create(&g_mrb, gpu_rt_context_get(&g_mrb),
+                                                 code, size, &layout, label, &err);
+  if (!pipe) {
+    mrb_raisef(&g_mrb, gpu_rt_error_class(&g_mrb, err.kind), "%s: %s: %s (VkResult %d)",
+               label ? label : "pipeline", err.operation, err.reason, (int)err.vk_result);
+  }
+  GSP_LEAVE();
+  return pipe;
+}
+
+/* One dispatch of a fused kernel, said in steps because the FFI passes no
+ * array of pointers: begin, each buffer in binding order (the result last),
+ * each word of push constants in order (a float as its bits), dispatch. */
+#define GSP_FUSE_BUFFERS 17
+#define GSP_FUSE_WORDS 80
+static gpu_rt_buffer *fuse_bufs[GSP_FUSE_BUFFERS];
+static uint32_t fuse_words[GSP_FUSE_WORDS];
+static int fuse_nbuf, fuse_nwords, fuse_overflow;
+
+void gsp_fuse_begin(void) { fuse_nbuf = fuse_nwords = fuse_overflow = 0; }
+
+void gsp_fuse_buffer(void *buf) {
+  if (fuse_nbuf < GSP_FUSE_BUFFERS) fuse_bufs[fuse_nbuf++] = buf; else fuse_overflow = 1;
+}
+
+void gsp_fuse_word(long word) {
+  if (fuse_nwords < GSP_FUSE_WORDS) fuse_words[fuse_nwords++] = (uint32_t)word; else fuse_overflow = 1;
+}
+
+void gsp_fuse_float(double value) {
+  float f = (float)value;
+  uint32_t bits;
+  memcpy(&bits, &f, sizeof(bits));
+  gsp_fuse_word((long)bits);
+}
+
+long gsp_fuse_dispatch(void *pipe, long count, const char *label) {
+  GSP_ENTER(-1);
+  if (fuse_overflow) mrb_raise(&g_mrb, E_ARGUMENT_ERROR, "too many arrays or push constants");
+  gpu_rt_dispatch_desc d = {
+    .pipeline = pipe,
+    .buffers = fuse_bufs, .buffer_count = (uint32_t)fuse_nbuf,
+    .push_constants = fuse_words, .push_constant_size = (uint32_t)fuse_nwords * sizeof(uint32_t),
+    .groups = { ((uint32_t)count + 255) / 256 },
+    .label = label,
+  };
+  gpu_rt_dispatch(&g_mrb, &d);
+  GSP_LEAVE();
+  return 0;
+}
+
+/* The buffer's float32 bytes, to a file. */
+long gsp_buffer_save(void *buf, const char *path) {
+  GSP_ENTER(-1);
+  size_t n = gpu_rt_buffer_count(&g_mrb, buf);
+  const float *p = gpu_rt_buffer_map(&g_mrb, buf);   /* runs the batch first */
+  FILE *f = fopen(path, "wb");
+  size_t wrote = f ? fwrite(p, sizeof(float), n, f) : 0;
+  if (f) fclose(f);
+  gpu_rt_buffer_unmap(&g_mrb, buf);
+  if (wrote != n) mrb_raisef(&g_mrb, E_RUNTIME_ERROR, "cannot write %s", path);
+  GSP_LEAVE();
+  return 0;
+}
+
 long gsp_sync(void) {
   GSP_ENTER(-1);
   gpu_rt_sync(&g_mrb, gpu_rt_context_get(&g_mrb));
