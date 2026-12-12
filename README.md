@@ -236,6 +236,12 @@ void main() {
 that variant once. `GPU.fuse` puts the dtypes into the signature (`"0:es:bi"`: a `UInt8`
 array and an Integer).
 
+**No complex numbers.** A block's elements are real. A `GPU::SComplex` raises
+`TypeError` in `map`, `map2`, `GPU.kernel` and `dot`, as in `GPU.fuse` (and `sum` of one
+is mruby-gpu-narray's `NoMethodError`): its
+buffer is float32 with a last dimension of 2, so as a float32 array its real and
+imaginary parts would be separate elements. Take `#real` or `#magnitude` first.
+
 **Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` convert each
 element's value to a float and return a Float, also for integer arrays. `a.sum` without
 a block is mruby-gpu-narray's, and exact.
@@ -458,7 +464,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 239/239 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 247/247 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License

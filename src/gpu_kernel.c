@@ -265,6 +265,8 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
       (mrb_int)k->inputs, argc);
   }
 
+  struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
+
   /* Copy out of the VM stack before allocating anything. */
   mrb_value args[2] = {mrb_nil_value(), mrb_nil_value()};
   gpu_rt_buffer *in[2] = {NULL, NULL};
@@ -275,6 +277,16 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     if (!in[i]) {
       mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
                  mrb_obj_classname(mrb, args[i]));
+    }
+    /* A GPU::SComplex of shape S is a float32 buffer of shape S + [2]. As a
+     * float32 array its real and imaginary parts would be separate elements,
+     * and the result would not be complex: refuse it, as GPU.fuse does. */
+    if (mrb_obj_is_kind_of(mrb, args[i], scomplex)) {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+        "a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, "
+        "got %s as argument %i (a block has no complex numbers; "
+        "take #real or #magnitude first)",
+        mrb_obj_classname(mrb, args[i]), i + 1);
     }
     dtype[i] = gpu_rt_buffer_dtype(mrb, in[i]);
   }
@@ -353,16 +365,13 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
 
   if (k->reduce == REDUCE_NONE) {
     /* The result has the first array's shape and the dtype of the block's
-     * expression. A float32 result of a float32 array keeps the array's
-     * class, so that a GPU::SComplex stays one. */
+     * expression. */
     uint32_t per = elements_per_thread(k->out_dtype);
     dispatch.groups[0] = ((n + per - 1) / per + 255) / 256;
     out_desc.dtype = k->out_dtype;
     out_desc.ndim = ndim;
     memcpy(out_desc.shape, shape, sizeof(out_desc.shape));
-    struct RClass *klass =
-      (k->out_dtype == GPU_RT_DTYPE_FLOAT32 && dtype[0] == GPU_RT_DTYPE_FLOAT32)
-        ? mrb_obj_class(mrb, args[0]) : dtype_class(mrb, k->out_dtype);
+    struct RClass *klass = dtype_class(mrb, k->out_dtype);
     gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
     /* Wrapped before dispatching: a failed dispatch raises, and the GC can
      * only free what it owns. */

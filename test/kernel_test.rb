@@ -707,6 +707,29 @@ end
 assert_array("fuse: uint8() gives a UInt8 from floats", GPU::UInt8, [0, 3, 4, 6, 7],
              GPU.fuse { |x, gain| uint8(x * gain) }.call(f32, 1.5))
 assert_true("fuse: an integer result is one dispatch", dispatches { sum2.call(u8, u16).to_a } == ["fuse"])
+# A GPU::SComplex of shape S is a float32 buffer of shape S + [2]: as a
+# float32 array its real and imaginary parts would be separate elements.
+spectrum = GPU::SFloat[1, 2, 3, 4].rfft
+assert_raise_with("map over a GPU::SComplex -> TypeError", TypeError, "GPU::SComplex", "argument 1") do
+  spectrum.map { |x| x * 2 }
+end
+assert_raise_with("map2 with a GPU::SComplex second -> TypeError", TypeError, "GPU::SComplex", "argument 2") do
+  GPU::SFloat.new(*spectrum.shape, 2).fill(1).map2(spectrum) { |x, y| x + y }
+end
+assert_raise("map2 of two GPU::SComplex -> TypeError", TypeError) { spectrum.map2(spectrum) { |x, y| x + y } }
+assert_raise("GPU.kernel called with a GPU::SComplex -> TypeError", TypeError) do
+  GPU.kernel { |x| x }.call(spectrum)
+end
+# mruby-gpu-narray's own GPU::SComplex#sum refuses before a kernel is reached.
+assert_raise_with("sum { } over a GPU::SComplex -> NoMethodError, from mruby-gpu-narray",
+                  NoMethodError, "GPU::SComplex") { spectrum.sum { |x| x } }
+assert_raise("...and a reduction kernel called with one -> TypeError", TypeError) do
+  GPU.kernel(reduce: :sum) { |x| x }.call(spectrum)
+end
+assert_raise("dot with a GPU::SComplex -> TypeError", TypeError) { spectrum.dot(spectrum) }
+assert_true("the parts of a GPU::SComplex are GPU::SFloat, and those a block takes",
+            spectrum.magnitude.map { |x| x * 2 }.class == GPU::SFloat &&
+            spectrum.real.map { |x| x * 2 }.to_a == spectrum.real.to_a.map { |v| v * 2 })
 assert_raise("fuse: a GPU::SComplex is still refused -> TypeError", TypeError) do
   sum2.call(f32, GPU::SFloat[1, 2, 3, 4].rfft)
 end
