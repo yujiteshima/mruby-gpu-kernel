@@ -1,6 +1,8 @@
 # mruby-gpu-kernel -- known-value tests. Needs a Vulkan device and
 # glslangValidator on PATH.
 # Run: mruby test/kernel_test.rb
+# test/aot/run.sh tests the kernels that are compiled when the program is
+# built, with an mruby that has a table of them.
 
 $pass = 0
 $fail = 0

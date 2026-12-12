@@ -202,7 +202,12 @@ module GPUKernelAOT
 
     def check_call(node, bound, prelude, problems, depth)
       if node.receiver
-        if OPERATORS.include?(node.name)
+        if node.name == :[] && !(node.receiver.type == :local_variable_read_node &&
+                                 bound[node.receiver.name] == :rest)
+          # v[0] is an argument of a |*v| block. Anything else that is indexed
+          # is not a number: `rows.map { |r| r[2] }` is ordinary Ruby.
+          problems << "it indexes a value"
+        elsif OPERATORS.include?(node.name)
           check(node.receiver, bound, prelude, problems, depth)
         else
           problems << "it calls #{node.name} on a value"
@@ -272,7 +277,7 @@ module GPUKernelAOT
           problems << "its parameters are not plain names"
         end
       end
-      bound[list.rest.name] = true if list.rest && list.rest.type == :rest_parameter_node && list.rest.name
+      bound[list.rest.name] = :rest if list.rest && list.rest.type == :rest_parameter_node && list.rest.name
     end
 
     def number?(node)
