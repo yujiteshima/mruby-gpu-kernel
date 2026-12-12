@@ -228,6 +228,11 @@ a call is the shape arithmetic in C, one lookup, and one recorded dispatch: abou
 on an Apple M6, where tracing a block is about 20 µs and compiling a shader is tens
 of milliseconds, because glslangValidator is a process. Keep the fused object, rather than calling `GPU.fuse` in a loop.
 
+A traced expression belongs to the block that traced it. `#expr` is for looking at:
+using it inside another block raises `ArgumentError`, because its variables are that
+other block's parameters. To share part of an expression, share a Ruby method or lambda
+that builds it.
+
 **The output** is `GPU::SFloat`, and so are the inputs for now: an array of another
 class raises `TypeError`, as does an argument that is neither an array nor a number.
 Integer arrays come with typed kernels.
@@ -269,7 +274,8 @@ precision -- the same arrangement as the base gem's `#sum`. Compared with
 ### Not yet
 
 One output. `map` and `GPU.kernel` take at most two inputs and do not broadcast;
-`GPU.fuse` has no reductions. `GPU::SFloat` only. No loop whose count depends on the
+`GPU.fuse` has no reductions. `GPU::SFloat` only: an array of another dtype raises
+`TypeError`, in `map`, `map2`, `GPU.kernel` and `dot` as in `GPU.fuse`. No loop whose count depends on the
 data, and no indexing into neighbouring elements. A shader that fails to compile raises
 `GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
 every failure of the device or the driver; the classes are mruby-gpu-runtime's.
@@ -340,7 +346,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 129/129 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 148/148 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License

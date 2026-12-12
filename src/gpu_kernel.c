@@ -241,6 +241,14 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
       mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
                  mrb_obj_classname(mrb, args[i]));
     }
+    /* The shader reads every input as float32. An array of another dtype
+     * with the same shape is shorter in bytes, so reading it would run past
+     * its end: refuse it here. (GPU::SComplex is float32.) */
+    if (gpu_rt_buffer_dtype(mrb, in[i]) != GPU_RT_DTYPE_FLOAT32) {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+        "a kernel takes float32 arrays (GPU::SFloat) for now, got %s as argument %i",
+        mrb_obj_classname(mrb, args[i]), i + 1);
+    }
     len[i] = (uint32_t)(gpu_rt_buffer_size(mrb, in[i]) / sizeof(float));
   }
   /* Two arrays must have one shape: [2, 3] with [3, 2] is an error although
@@ -261,6 +269,14 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     }
   }
 
+  /* What the shader relies on, whatever was checked above: every input holds
+   * at least the n float32 words it reads. */
+  if (k->inputs == 2 && len[1] < len[0]) {
+    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
+      "the second array holds %i float32 elements and the kernel reads %i",
+      (mrb_int)len[1], (mrb_int)len[0]);
+  }
+
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
   uint32_t n = len[0];
   uint32_t groups = (n + 255) / 256;
@@ -275,14 +291,9 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
   };
 
   if (k->reduce == REDUCE_NONE) {
-    /* The result has the first array's shape. (An array that is not float32
-     * is still read as float32 words, and comes back flat; kernel#9.) */
-    if (gpu_rt_buffer_dtype(mrb, in[0]) == GPU_RT_DTYPE_FLOAT32) {
-      out_desc.ndim = gpu_rt_buffer_ndim(mrb, in[0]);
-      gpu_rt_buffer_shape(mrb, in[0], out_desc.shape);
-    } else {
-      out_desc.size = (size_t)n * sizeof(float);
-    }
+    /* The result has the first array's shape. */
+    out_desc.ndim = gpu_rt_buffer_ndim(mrb, in[0]);
+    gpu_rt_buffer_shape(mrb, in[0], out_desc.shape);
     gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
     /* Wrapped before dispatching: a failed dispatch raises, and the GC can
      * only free what it owns. */
@@ -557,11 +568,13 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
     .usage = GPU_RT_BUFFER_STORAGE, .dtype = GPU_RT_DTYPE_FLOAT32, .ndim = plan.ndim,
   };
   memcpy(out_desc.shape, plan.shape, sizeof(out_desc.shape));
+  /* The class is looked up, not kept: mruby-gpu-narray owns it. Looked up
+   * before the buffer exists, because the lookup can raise and nothing would
+   * free the buffer then. */
+  struct RClass *sfloat = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SFloat");
   gpu_rt_buffer *out = gpu_rt_buffer_create(mrb, ctx, &out_desc);
   /* Wrapped before dispatching: a failed dispatch raises, and the GC can only
-   * free what it owns. The class is looked up, not kept: mruby-gpu-narray
-   * owns it. */
-  struct RClass *sfloat = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SFloat");
+   * free what it owns. */
   mrb_value result = gpu_rt_buffer_wrap(mrb, sfloat, out);
 
   plan.bufs[plan.arrays] = out;

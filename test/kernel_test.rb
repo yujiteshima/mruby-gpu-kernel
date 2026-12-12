@@ -355,6 +355,74 @@ assert_raise("a fused kernel is not a GPU::Kernel to call -> TypeError", TypeErr
   GPU.fuse { |x| x * 5 }.specialize("0:e").call(a3)
 end
 
+assert_raise_with("GPU.fuse(arity: 17) fails when it is created", ArgumentError, "16") do
+  GPU.fuse(arity: 17) { |*v| v[0] }
+end
+
+# a traced expression belongs to the block that traced it
+diff = GPU.fuse { |x, y| x - y }
+assert_raise_with("another block's expression in GPU.fuse -> ArgumentError", ArgumentError, "another block") do
+  GPU.fuse { |s, a, b| diff.expr * s }
+end
+assert_raise("another block's expression in map -> ArgumentError", ArgumentError) do
+  a3.map { |x| diff.expr + x }
+end
+assert_raise("...also deep inside the block's own expression", ArgumentError) do
+  GPU.fuse { |x| where(x > 0, iterate(x, 2) { |acc, i| acc + diff.expr }, 0) }
+end
+assert_ary("a Ruby method that builds the expression is the way to reuse one", [18.0, 36.0],
+           begin
+             minus = lambda { |p, q| p - q }
+             GPU.fuse { |s, a, b| minus.call(a, b) * s }.call(2.0, GPU::SFloat[10, 20], GPU::SFloat[1, 2]).to_a
+           end)
+
+# Infinity and NaN have no GLSL literal. Only storing them is checked: what
+# arithmetic does with them is the device's (x + Infinity is 0.0 on Metal).
+inf = Float::INFINITY
+nan = 0.0 / 0.0
+assert_true("a captured Float::INFINITY compiles, in map",
+            a3.map { |x| where(x > 4, inf, x) }.to_a == [3.0, inf, inf] &&
+            a3.map { |x| where(x > 4, -inf, x) }.to_a == [3.0, -inf, -inf],
+            GPU.kernel_source { |x| where(x > 4, inf, x) })
+assert_true("...and in GPU.fuse", GPU.fuse { |x| where(x > 4, inf, x) }.call(a3).to_a == [3.0, inf, inf])
+assert_true("a captured NaN compiles, in map and in GPU.fuse",
+            begin
+              r = a3.map { |x| where(x > 4, nan, x) }.to_a
+              q = GPU.fuse { |x| where(x > 4, nan, x) }.call(a3).to_a
+              r[0] == 3.0 && r[1].nan? && r[2].nan? && q[0] == 3.0 && q[1].nan? && q[2].nan?
+            end)
+
+# one shape, different dtypes: the shader reads float32, so the shorter buffer
+# must never be read past its end
+f64 = GPU::SFloat.new(64).fill(1)
+assert_raise_with("SFloat map2 UInt8 of one shape -> TypeError", TypeError, "GPU::UInt8", "argument 2") do
+  f64.map2(GPU::UInt8.new(64).fill(1)) { |x, y| y }
+end
+assert_raise("UInt8 map2 SFloat -> TypeError", TypeError) do
+  GPU::UInt8.new(64).fill(1).map2(f64) { |x, y| x + y }
+end
+assert_raise("SFloat map2 UInt16 -> TypeError", TypeError) do
+  f64.map2(GPU::UInt16.new(64).fill(1)) { |x, y| y }
+end
+assert_raise("SFloat.dot(UInt8) -> TypeError", TypeError) { f64.dot(GPU::UInt8.new(64).fill(1)) }
+assert_raise("UInt8.dot(SFloat) -> TypeError", TypeError) { GPU::UInt8.new(64).fill(1).dot(f64) }
+assert_raise("a two-input GPU.kernel with an Int32 -> TypeError", TypeError) do
+  GPU.kernel { |x, y| x + y }.call(f64, GPU::Int32.new(64).fill(1))
+end
+assert_raise("map over a UInt8 -> TypeError", TypeError) { GPU::UInt8.new(64).fill(1).map { |x| x } }
+assert_raise("sum { } over a UInt16 -> TypeError", TypeError) { GPU::UInt16.new(64).fill(1).sum { |x| x } }
+assert_raise("65,536 elements, with other arrays around the short one -> TypeError", TypeError) do
+  around = []
+  4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+  short = GPU::UInt8.new(65536).fill(0)
+  4.times { around << GPU::SFloat.new(65536).fill(12345.0) }
+  GPU::SFloat.new(65536).fill(0.0).map2(short) { |x, y| y }
+end
+assert_near("dot of two SFloat still works", 64.0, f64.dot(GPU::SFloat.new(64).fill(1)))
+assert_raise("dot needs one shape, as in NumPy: [3] with [1, 3] -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat[1, 2, 3].dot(GPU::SFloat[[1, 2, 3]])
+end
+
 # ---- GPU.fuse in two dimensions ----
 # A two-dimensional array reads back nested, so to_a is flattened here.
 flat = lambda { |na| na.to_a.flatten }
