@@ -23,6 +23,9 @@
 #     Use where(cond, a, b) for a branch and iterate(init, n) { |acc, i| } for
 #     a loop; combine conditions with `&`, `|` and `!`. A Ruby loop with a
 #     count known at trace time (3.times { ... }) is simply unrolled.
+#   * The tree has no types. The arrays' dtypes are known only at a call, so
+#     the generator types the tree when it prints it (Codegen), and the same
+#     traced block is printed again for arrays of other dtypes.
 
 module GPU
   # A node in the traced expression tree.
@@ -47,7 +50,7 @@ module GPU
         raise TypeError,
               "a GPU kernel expression takes Numeric or Expr, got #{value.class}"
       end
-      new(:const, [value.to_f])
+      new(:const, [value])   # an Integer stays one: see Codegen
     end
 
     # wrap, then insist on a float-typed node. `what` names the operation for
@@ -123,10 +126,12 @@ module GPU
     def inspect
       case @op
       when :var    then @args[0]
-      when :const  then Expr.literal(@args[0])
+      when :const  then @args[0].is_a?(Integer) ? @args[0].to_s : Expr.literal(@args[0])
       when :bconst then @args[0].to_s
       when :acc    then "acc"
       when :idx    then "i"
+      when :index  then @args[0] ? "(index #{@args[0]})" : "index"
+      when :cast   then "(#{@args[0]} #{@args[1].inspect})"
       when :and    then "(& #{@args[0].inspect} #{@args[1].inspect})"
       when :or     then "(| #{@args[0].inspect} #{@args[1].inspect})"
       when :not    then "(! #{@args[0].inspect})"
@@ -143,39 +148,168 @@ module GPU
   # loop is a `for` in GLSL, not an expression), so the generator returns the
   # expression string and collects those statements in #lines, indented for
   # the block they belong in.
+  #
+  # The tree has no types: a block is traced before the arrays are known. The
+  # generator gives each node one when it prints, from the dtypes of the
+  # variables:
+  #
+  #   :f32                a float in GLSL
+  #   :u8, :u16, :i32     an int in GLSL; which one decides the result's dtype
+  #   :weak               an Integer literal, an Integer argument, the element
+  #                       index or a loop's round: a number without a dtype
+  #
+  # An operation has the widest type of its operands (weak < u8 < u16 < i32 <
+  # f32), which are mruby-gpu-narray's promotion rules. A weak value takes the
+  # type of what it meets, and where only weak values meet (1 / 2, idx > 5,
+  # the whole block) they are floats if the first array is a GPU::SFloat and
+  # ints otherwise. So a kernel over GPU::SFloat arrays is all floats, as it
+  # was before there were other dtypes.
   class Codegen
+    RANK = { weak: 0, u8: 1, u16: 2, i32: 3, f32: 4 }.freeze
+
+    # Built-ins that GLSL also has for int. The others turn an int into a float.
+    INT_FUNCS = [:abs, :sign, :min, :max, :clamp].freeze
+
+    # Float -> integer dtype: the limits as floats and as ints.
+    SATURATE = {
+      u8:  ["0.0", "255.0", "0", "255"],
+      u16: ["0.0", "65535.0", "0", "65535"],
+      i32: ["-2147483648.0", "2147483648.0", "(-2147483647 - 1)", "2147483647"]
+    }.freeze
+
+    # Functions a shader gets only when the expression uses them. Both follow
+    # mruby-gpu-narray (shader/elementwise.comp): integer division rounds
+    # toward negative infinity and x / 0 is 0; a float becomes an integer by
+    # truncating toward zero and saturating, and NaN becomes 0.
+    HELPERS = {
+      floor_div: <<~GLSL,
+        int floor_div(int x, int y) {
+            if (y == 0) { return 0; }
+            uint ux = x < 0 ? uint(-x) : uint(x);
+            uint uy = y < 0 ? uint(-y) : uint(y);
+            uint uq = ux / uy;
+            if ((x < 0) == (y < 0)) { return int(uq); }
+            return -int(uq) - (uq * uy != ux ? 1 : 0);
+        }
+      GLSL
+      saturate: <<~GLSL
+        int saturate(float f, float lo, float hi, int ilo, int ihi) {
+            if ((floatBitsToUint(f) & 0x7fffffffu) > 0x7f800000u) { return 0; }
+            if (f <= lo) { return ilo; }
+            if (f >= hi) { return ihi; }
+            return int(f);
+        }
+      GLSL
+    }.freeze
+
     attr_reader :lines
 
-    def initialize(depth = 1)
+    # The dimensions whose coordinate the expression read with index(d), for
+    # a generator without a rank.
+    attr_reader :coords
+
+    # vars:    name -> type, for the block's parameters; float where not given
+    # default: the first array's type, which weak values fall back to
+    # rank:    the result's dimensions when the coordinates c0, c1, ... exist
+    #          for exactly those (GPU.fuse); nil when the shader computes each
+    #          coordinate that is asked for (GPU.kernel)
+    def initialize(depth = 1, vars = {}, default = :f32, rank = nil)
       @lines = []
       @depth = depth
+      @vars = vars
+      @default_type = default
+      @default = Codegen.glsl(default)
+      @rank = rank
       @tmp = 0
-      @scopes = [{}]   # per open block: loop node -> its accumulator name
-      @names = {}      # acc / idx node -> GLSL name, set when its loop is emitted
+      @scopes = [{}]    # per open block: loop node -> [accumulator name, :int / :float]
+      @names = {}       # acc / idx node -> GLSL name, set when its loop is emitted
+      @acc_class = {}   # acc node -> :int / :float, likewise
+      @acc_types = {}   # acc node -> type, set when its loop is typed
+      @types = {}
+      @helpers = []
+      @coords = []
     end
 
-    def expr(e)
-      case e.op
-      when :var    then e.args[0]
-      when :const  then Expr.literal(e.args[0])
-      when :bconst then e.args[0] ? "true" : "false"
-      when :acc, :idx
-        @names[e.object_id] ||
-          raise(ArgumentError, "a loop variable was used outside its iterate block")
-      when :neg   then "(-#{expr(e.args[0])})"
-      when :not   then "(!#{expr(e.args[0])})"
-      when :and   then "(#{expr(e.args[0])} && #{expr(e.args[1])})"
-      when :or    then "(#{expr(e.args[0])} || #{expr(e.args[1])})"
-      when :+, :-, :*, :/, :>, :<, :>=, :<=, :==, :!=
-        "(#{expr(e.args[0])} #{e.op} #{expr(e.args[1])})"
-      when :where
-        "(#{expr(e.args[0])} ? #{expr(e.args[1])} : #{expr(e.args[2])})"
-      when :loop  then loop(e)
-      else "#{e.op}(#{e.args.map { |a| expr(a) }.join(', ')})"
-      end
+    # :int or :float for a type, nil for :weak.
+    def self.glsl(type)
+      return nil if type == :weak
+      type == :f32 ? :float : :int
+    end
+
+    def self.wider(a, b)
+      RANK[a] >= RANK[b] ? a : b
+    end
+
+    # The GLSL of the functions the expression needs, to go before main().
+    def helpers
+      @helpers.map { |h| HELPERS[h] + "\n" }.join
+    end
+
+    # [GLSL, type] of the whole block: the type is the result's dtype.
+    def result(tree)
+      t = type(tree)
+      t = @default_type if t == :weak
+      [expr(tree, Codegen.glsl(t)), t]
+    end
+
+    def type(e)
+      @types[e.object_id] ||= type_of(e)
+    end
+
+    # The GLSL for `e`, as an int or a float when `want` says so.
+    def expr(e, want = nil)
+      t = type(e)
+      return condition(e) if t == :bool
+      as = Codegen.glsl(t) || want || @default
+      s, have = emit_as(e, as)
+      want ||= as
+      return s if have == want
+      "#{want}(#{s})"
     end
 
     private
+
+    def type_of(e)
+      case e.op
+      when :var   then @vars[e.args[0]] || :f32
+      when :const then e.args[0].is_a?(Integer) ? :weak : :f32
+      when :idx, :index then :weak
+      when :acc
+        @acc_types[e.object_id] ||
+          raise(ArgumentError, "a loop variable was used outside its iterate block")
+      when :cast  then e.args[0]
+      when :loop  then loop_type(e)
+      when :where then Codegen.wider(type(e.args[1]), type(e.args[2]))
+      when :neg, :+, :-, :*, :/ then widest(e.args)
+      else
+        if e.bool?
+          :bool
+        elsif INT_FUNCS.include?(e.op)
+          widest(e.args)
+        else
+          :f32
+        end
+      end
+    end
+
+    def widest(args)
+      args.map { |a| type(a) }.inject { |a, b| Codegen.wider(a, b) }
+    end
+
+    # The accumulator has the widest type of its start and of what a round
+    # gives, and a round's type depends on the accumulator's: go up until it
+    # holds. Types read through the accumulator are forgotten on the way.
+    def loop_type(e)
+      init, _count, acc, _idx, body = e.args
+      t = type(init)
+      while true
+        @acc_types[acc.object_id] = t
+        @types = {}
+        wider = Codegen.wider(t, type(body))
+        return t if wider == t
+        t = wider
+      end
+    end
 
     def emit(line)
       @lines << ("    " * @depth) + line
@@ -186,31 +320,119 @@ module GPU
       "#{prefix}#{@tmp}"
     end
 
+    def need(helper)
+      @helpers << helper unless @helpers.include?(helper)
+    end
+
+    def int_literal(v)
+      unless v >= -2147483648 && v <= 2147483647
+        raise RangeError, "#{v} does not fit in the 32 bits a kernel computes integers in"
+      end
+      v == -2147483648 ? "(-2147483647 - 1)" : v.to_s
+    end
+
+    # [GLSL, :int or :float]. `as` is what the node computes in; a leaf that
+    # is an int in the shader says so, and #expr converts it.
+    def emit_as(e, as)
+      case e.op
+      when :var
+        [e.args[0], Codegen.glsl(type(e)) || :int]
+      when :const
+        v = e.args[0]
+        return [Expr.literal(v), :float] unless v.is_a?(Integer)
+        as == :int ? [int_literal(v), :int] : [Expr.literal(v.to_f), :float]
+      when :idx
+        [@names[e.object_id] ||
+          raise(ArgumentError, "a loop variable was used outside its iterate block"), :int]
+      when :acc
+        [@names[e.object_id] ||
+          raise(ArgumentError, "a loop variable was used outside its iterate block"),
+         @acc_class[e.object_id]]
+      when :index then ["#{as}(#{coordinate(e.args[0])})", as]
+      when :neg   then ["(-#{expr(e.args[0], as)})", as]
+      when :+, :-, :*
+        ["(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})", as]
+      when :/
+        if as == :int
+          need(:floor_div)
+          ["floor_div(#{expr(e.args[0], as)}, #{expr(e.args[1], as)})", as]
+        else
+          ["(#{expr(e.args[0], as)} / #{expr(e.args[1], as)})", as]
+        end
+      when :where
+        ["(#{expr(e.args[0])} ? #{expr(e.args[1], as)} : #{expr(e.args[2], as)})", as]
+      when :cast then [cast(e.args[0], e.args[1]), as]
+      when :loop then loop(e, as)
+      else
+        # A built-in. Only INT_FUNCS can be here as ints.
+        ["#{e.op}(#{e.args.map { |a| expr(a, as) }.join(', ')})", as]
+      end
+    end
+
+    def condition(e)
+      case e.op
+      when :bconst then e.args[0] ? "true" : "false"
+      when :not    then "(!#{expr(e.args[0])})"
+      when :and    then "(#{expr(e.args[0])} && #{expr(e.args[1])})"
+      when :or     then "(#{expr(e.args[0])} || #{expr(e.args[1])})"
+      else
+        as = Codegen.glsl(widest(e.args)) || @default
+        "(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})"
+      end
+    end
+
+    # The uint the element's index is: idx in row-major order for nil, else
+    # the coordinate in dimension d, which is 0 past the last dimension.
+    def coordinate(d)
+      return "idx" if d.nil?
+      if @rank
+        d < @rank ? "c#{d}" : "0u"
+      else
+        @coords << d unless @coords.include?(d)
+        "c#{d}"
+      end
+    end
+
+    # float(e), int32(e), uint8(e), uint16(e).
+    def cast(to, e)
+      return expr(e, :float) if to == :f32
+      if Codegen.glsl(type(e)) == :float
+        need(:saturate)
+        return "saturate(#{expr(e, :float)}, #{SATURATE[to].join(', ')})"
+      end
+      s = expr(e, :int)
+      case to
+      when :u8  then "(#{s} & 255)"
+      when :u16 then "(#{s} & 65535)"
+      else s
+      end
+    end
+
     # iterate(init, count) { |acc, i| body } becomes
     #     float accN = <init>;
     #     for (int iN = 0; iN < count; iN++) { accN = <body>; }
     # and the expression is accN. A node reached twice inside one block is
     # emitted once; reached again in a different block it is emitted afresh
     # there, because the first accumulator is out of scope.
-    def loop(e)
+    def loop(e, as)
       @scopes.reverse_each { |s| return s[e.object_id] if s[e.object_id] }
       init, count, acc, idx, body = e.args
       acc_name = fresh("acc")
       i_name = fresh("i")
-      init_s = expr(init)
-      emit "float #{acc_name} = #{init_s};"
+      init_s = expr(init, as)
+      emit "#{as} #{acc_name} = #{init_s};"
       @names[acc.object_id] = acc_name
-      @names[idx.object_id] = "float(#{i_name})"
+      @acc_class[acc.object_id] = as
+      @names[idx.object_id] = i_name
       emit "for (int #{i_name} = 0; #{i_name} < #{count}; #{i_name}++) {"
       @depth += 1
       @scopes.push({})
-      body_s = expr(body)
+      body_s = expr(body, as)
       emit "#{acc_name} = #{body_s};"
       @scopes.pop
       @depth -= 1
       emit "}"
-      @scopes.last[e.object_id] = acc_name
-      acc_name
+      @scopes.last[e.object_id] = [acc_name, as]
     end
   end
 
@@ -246,6 +468,42 @@ module GPU
                         Expr.numeric(a, "where"), Expr.numeric(b, "where")])
     end
     alias select where
+
+    # The element's own position, as a number without a dtype: a float among
+    # floats and an int among ints.
+    #   index      its index in row-major order (0, 1, 2, ...)
+    #   index(d)   its coordinate in dimension d, 0 for the outermost; 0 in a
+    #              dimension the array does not have
+    #   row, col   index(0) and index(1): for an image [height, width], y and x
+    # In GPU.fuse this is the position in the result.
+    def index(d = nil)
+      unless d.nil? || (d.is_a?(Integer) && d >= 0 && d <= 3)
+        raise ArgumentError, "index takes a dimension from 0 to 3, got #{d.inspect}"
+      end
+      @reads_shape = true if d
+      Expr.new(:index, [d])
+    end
+
+    def row
+      index(0)
+    end
+
+    def col
+      index(1)
+    end
+
+    # Whether the block asked for a coordinate, which needs the shape.
+    def reads_shape?
+      @reads_shape ? true : false
+    end
+
+    # Conversions, to the dtype the result should have or to wrap in the
+    # middle of an expression. From a float to an integer they truncate
+    # toward zero and saturate, and NaN becomes 0; from an integer to a
+    # narrower one they keep the low bits. These are GPU::UInt8.cast's rules.
+    { float: :f32, uint8: :u8, uint16: :u16, int32: :i32 }.each do |name, type|
+      define_method(name) { |a| Expr.new(:cast, [type, Expr.numeric(a, name.to_s)]) }
+    end
 
     # iterate(init, count) { |acc, i| ... } -> the value of acc after `count`
     # rounds of acc = block(acc, i). A real GLSL `for` loop; `count` must be
@@ -291,65 +549,177 @@ module GPU
       @reduce
     end
 
-    def self.source_for(tree, inputs = 1, reduce = nil)
-      reduce ? reduce_source(tree, inputs, reduce) : map_source(tree, inputs)
+    # The gpu_rt_dtype codes the kernel was compiled for, one for each input.
+    def dtypes
+      @dtypes
     end
 
-    # Element-wise: one thread per element, out[idx] = expr.
-    def self.map_source(tree, inputs)
-      gen = Codegen.new(1)
-      result = gen.expr(tree)
-      prelude = gen.lines.map { |l| "#{l}\n" }.join
-      loads = "    float x = a[idx];\n"
-      loads += "    float y = b[idx];\n" if inputs == 2
-      out = inputs == 2 ? "c" : "b"
+    # The kernel for arrays of other dtypes than this one was compiled for.
+    # Kernel#call asks for it, so one kernel object serves every dtype: the
+    # tree is typed and printed again, and compiled once for each combination.
+    def variant(*codes)
+      unless @tree
+        raise TypeError, "this kernel was compiled from GLSL for float32 arrays, " \
+                         "and has no block to compile for other dtypes"
+      end
+      @variants ||= {}
+      @variants[codes] ||= GPU.kernel_for(@tree, @inputs, @reduce, codes)
+    end
+
+    # How a shader declares a buffer of each type, and what one element is
+    # once loaded. UInt8 and UInt16 are packed into 32-bit words, in host byte
+    # order: element i of a UInt8 array is bits 8 * (i % 4) and up of word
+    # i / 4. That is how mruby-gpu-narray stores them, and it needs no 8-bit
+    # or 16-bit storage feature of the device.
+    WORD = { f32: "float", i32: "int", u8: "uint", u16: "uint" }.freeze
+
+    # GLSL for element `i` (the name of a uint) of the buffer `buf`.
+    def self.load(type, buf, i)
+      case type
+      when :u8  then "int((#{buf}[#{i} >> 2u] >> ((#{i} & 3u) * 8u)) & 0xffu)"
+      when :u16 then "int((#{buf}[#{i} >> 1u] >> ((#{i} & 1u) * 16u)) & 0xffffu)"
+      else "#{buf}[#{i}]"
+      end
+    end
+
+    # "float x = a[idx];" and the like.
+    def self.declare(type, name, value)
+      "#{type == :f32 ? 'float' : 'int'} #{name} = #{value};"
+    end
+
+    # main(), and what it needs before it. `body` is the lines that load the
+    # inputs and prepare the result for the element `idx`; `result` is the
+    # GLSL of its value.
+    #
+    # One thread per element where an element is a word. For UInt8 and UInt16
+    # one thread owns one whole output word, 4 or 2 elements, so that no two
+    # threads write the same word.
+    def self.main(out, out_type, body, result, note)
+      text = body.map { |l| "    #{l}\n" }.join
+      if out_type == :f32 || out_type == :i32
+        return <<~GLSL
+          // generated by #{note}
+          void main() {
+              uint idx = gl_GlobalInvocationID.x;
+              if (idx >= pc.n) { return; }
+          #{text}    #{out}[idx] = #{result};
+          }
+        GLSL
+      end
+      per, bits, mask = out_type == :u8 ? [4, 8, "0xffu"] : [2, 16, "0xffffu"]
       <<~GLSL
+        // generated by #{note}
+        int element(uint idx) {
+        #{text}    return #{result};
+        }
+
+        void main() {
+            uint word = gl_GlobalInvocationID.x;
+            if (word * #{per}u >= pc.n) { return; }
+            uint packed = 0u;
+            for (uint k = 0u; k < #{per}u; k++) {
+                uint idx = word * #{per}u + k;
+                if (idx >= pc.n) { break; }
+                packed |= (uint(element(idx)) & #{mask}) << (k * #{bits}u);
+            }
+            #{out}[word] = packed;
+        }
+      GLSL
+    end
+
+    # The push constants of a kernel, and the lines that turn idx into the
+    # coordinates the block read with index(d), row or col. The shape arrives
+    # padded on the right with 1 to four dimensions, as each dimension's
+    # extent e<d> and the elements one step in it covers, s<d>. So one shader
+    # serves every rank, and a dimension the array does not have is 0.
+    def self.coordinates(used)
+      return ["layout(push_constant) uniform PushConstants { uint n; } pc;", []] if used.empty?
+      pc = "layout(push_constant) uniform PushConstants {\n" \
+           "    uint n;\n" \
+           "    uint s0; uint s1; uint e1; uint s2; uint e2; uint e3;\n" \
+           "} pc;"
+      lines = used.sort.map do |d|
+        case d
+        when 0 then "uint c0 = idx / pc.s0;"
+        when 3 then "uint c3 = idx % pc.e3;"
+        else "uint c#{d} = (idx / pc.s#{d}) % pc.e#{d};"
+        end
+      end
+      [pc, lines]
+    end
+
+    def self.source_for(tree, inputs = 1, reduce = nil, types = nil)
+      build(tree, inputs, reduce, types)[0]
+    end
+
+    # [GLSL, the result's type, whether the shader takes the shape]
+    def self.build(tree, inputs = 1, reduce = nil, types = nil)
+      types ||= [:f32] * inputs
+      reduce ? reduce_source(tree, inputs, reduce, types) : map_source(tree, inputs, types)
+    end
+
+    def self.loads(inputs, types)
+      loads = [declare(types[0], "x", load(types[0], "a", "idx"))]
+      loads << declare(types[1], "y", load(types[1], "b", "idx")) if inputs == 2
+      loads
+    end
+
+    def self.generator(depth, inputs, types)
+      vars = { "x" => types[0] }
+      vars["y"] = types[1] if inputs == 2
+      Codegen.new(depth, vars, types[0])
+    end
+
+    # Element-wise: out[idx] = expr.
+    def self.map_source(tree, inputs, types)
+      gen = generator(1, inputs, types)
+      result, out_type = gen.result(tree)
+      pc, coords = coordinates(gen.coords)
+      out = inputs == 2 ? "c" : "b"
+      body = coords + loads(inputs, types) + gen.lines.map { |l| l[4..-1] }
+      source = <<~GLSL
         #version 450
 
         layout(local_size_x = 256) in;
 
-        #{bindings(inputs, out)}
+        #{bindings(inputs, out, types, out_type)}
 
-        layout(push_constant) uniform PushConstants { uint n; } pc;
+        #{pc}
 
-        // generated by GPU.kernel
-        void main() {
-            uint idx = gl_GlobalInvocationID.x;
-            if (idx >= pc.n) { return; }
-        #{loads}#{prelude}    #{out}[idx] = #{result};
-        }
+        #{gen.helpers}#{main(out, out_type, body, result, 'GPU.kernel')}
       GLSL
+      [source.chomp, out_type, !coords.empty?]
     end
 
     # Reduction: expr per element, then a tree reduction in shared memory, one
     # partial per workgroup. The host combines the partials (gpu_kernel.c).
     # The bounds check is an `if`, not a `return`: every thread must reach
-    # the barriers.
-    def self.reduce_source(tree, inputs, reduce)
+    # the barriers. The reduction is in float32 whatever the inputs are.
+    def self.reduce_source(tree, inputs, reduce, types)
       identity, combine, _code = REDUCE[reduce]
-      gen = Codegen.new(2)
-      result = gen.expr(tree)
-      prelude = gen.lines.map { |l| "#{l}\n" }.join
-      loads = "        float x = a[idx];\n"
-      loads += "        float y = b[idx];\n" if inputs == 2
-      <<~GLSL
+      gen = generator(2, inputs, types)
+      result = gen.expr(tree, :float)
+      pc, coords = coordinates(gen.coords)
+      body = (coords + loads(inputs, types)).map { |l| "        #{l}\n" }.join +
+             gen.lines.map { |l| "#{l}\n" }.join
+      source = <<~GLSL
         #version 450
 
         layout(local_size_x = 256) in;
 
-        #{bindings(inputs, "partial")}
+        #{bindings(inputs, "partial", types, :f32)}
 
-        layout(push_constant) uniform PushConstants { uint n; } pc;
+        #{pc}
 
         shared float sdata[256];
 
-        // generated by GPU.kernel (reduce: #{reduce})
+        #{gen.helpers}// generated by GPU.kernel (reduce: #{reduce})
         void main() {
             uint tid = gl_LocalInvocationID.x;
             uint idx = gl_GlobalInvocationID.x;
             float v = #{identity};
             if (idx < pc.n) {
-        #{loads}#{prelude}        v = #{result};
+        #{body}        v = #{result};
             }
             sdata[tid] = v;
             barrier();
@@ -360,25 +730,71 @@ module GPU
             if (tid == 0u) { partial[gl_WorkGroupID.x] = sdata[0]; }
         }
       GLSL
+      [source, :f32, !coords.empty?]
     end
 
-    def self.bindings(inputs, out)
-      lines = ["layout(set = 0, binding = 0) buffer BufA { float a[]; };"]
-      lines << "layout(set = 0, binding = 1) buffer BufB { float b[]; };" if inputs == 2
+    def self.bindings(inputs, out, types = [:f32, :f32], out_type = :f32)
+      lines = ["layout(set = 0, binding = 0) buffer BufA { #{WORD[types[0]]} a[]; };"]
+      lines << "layout(set = 0, binding = 1) buffer BufB { #{WORD[types[1]]} b[]; };" if inputs == 2
       slot = inputs == 2 ? 2 : 1
       name = out == "partial" ? "BufOut" : "Buf#{out.upcase}"
-      lines << "layout(set = 0, binding = #{slot}) buffer #{name} { float #{out}[]; };"
+      lines << "layout(set = 0, binding = #{slot}) buffer #{name} { #{WORD[out_type]} #{out}[]; };"
       lines.join("\n")
     end
   end
 
-  # Run the block once over proxies and return the GLSL it traces to.
-  # `inputs` is 1 (|x|) or 2 (|x, y|).
-  def self.trace(inputs, reduce, &block)
+  # The types of the code generator, in the order of gpu_rt_dtype, and the
+  # classes mruby-gpu-narray has for them.
+  TYPES = [:f32, :u8, :u16, :i32].freeze
+  TYPE_CLASSES = [:SFloat, :UInt8, :UInt16, :Int32].freeze
+
+  # The gpu_rt_dtype code of an array, or of one of the array classes.
+  # Anything else is float32, and Kernel#call refuses what is not an array.
+  def self.dtype_code(obj)
+    (1..3).each do |code|
+      klass = const_get(TYPE_CLASSES[code])
+      return code if obj.is_a?(klass) || obj.equal?(klass)
+    end
+    0
+  end
+
+  def self.trace_tree(inputs, &block)
     vars = [Expr.new(:var, ["x"])]
     vars << Expr.new(:var, ["y"]) if inputs == 2
-    tree = Expr.numeric(KernelContext.new.instance_exec(*vars, &block), "a kernel body")
-    Kernel.source_for(tree, inputs, reduce)
+    Expr.numeric(KernelContext.new.instance_exec(*vars, &block), "a kernel body")
+  end
+
+  # dtypes: [GPU::UInt8, GPU::SFloat] -> [1, 0]; nil -> float32 for each input.
+  def self.kernel_codes(dtypes, inputs)
+    return [0] * inputs if dtypes.nil?
+    list = dtypes.is_a?(Array) ? dtypes : [dtypes]
+    unless list.size == inputs
+      raise ArgumentError, "dtypes: names #{list.size} array(s), and the kernel takes #{inputs}"
+    end
+    list.map do |klass|
+      code = (0...TYPE_CLASSES.size).find { |c| klass.equal?(const_get(TYPE_CLASSES[c])) }
+      unless code
+        raise TypeError, "dtypes: takes GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32, " \
+                         "got #{klass.inspect}"
+      end
+      code
+    end
+  end
+
+  # The compiled kernel for a traced tree and the dtypes of its inputs.
+  # Identical source is compiled once.
+  def self.kernel_for(tree, inputs, reduce, codes)
+    source, out_type, shape = Kernel.build(tree, inputs, reduce, codes.map { |c| TYPES[c] })
+    @kernel_cache ||= {}
+    @kernel_cache[source] ||= begin
+      k = Kernel.compile(source, inputs, reduce ? Kernel::REDUCE[reduce][2] : 0,
+                         codes[0] | ((codes[1] || 0) << 2), TYPES.index(out_type), shape ? 1 : 0)
+      k.instance_variable_set(:@inputs, inputs)
+      k.instance_variable_set(:@reduce, reduce)
+      k.instance_variable_set(:@tree, tree)
+      k.instance_variable_set(:@dtypes, codes)
+      k
+    end
   end
 
   def self.kernel_inputs(arity, block)
@@ -402,29 +818,27 @@ module GPU
   # GPU.kernel { |x, y| ... }                 -> two inputs (from the block's arity)
   # GPU.kernel(arity: 2) { ... }              -> two inputs, stated explicitly
   # GPU.kernel(reduce: :sum) { |x| ... }      -> Kernel#call returns a Float
+  # GPU.kernel(dtypes: GPU::UInt8) { ... }    -> compiled for that dtype at once
   #
   # Traces the block and returns a reusable, compiled kernel. Identical source
-  # is compiled once and cached, so calling this in a loop is cheap.
-  def self.kernel(arity: nil, reduce: nil, &block)
+  # is compiled once and cached, so calling this in a loop is cheap. The
+  # kernel is compiled for GPU::SFloat arrays unless dtypes: says otherwise,
+  # and Kernel#call compiles it again for arrays of other dtypes.
+  def self.kernel(arity: nil, reduce: nil, dtypes: nil, &block)
     raise ArgumentError, "GPU.kernel requires a block" unless block
     inputs = kernel_inputs(arity, block)
     check_reduce(reduce)
-    source = trace(inputs, reduce, &block)
-    @kernel_cache ||= {}
-    @kernel_cache[source] ||= begin
-      k = Kernel.compile(source, inputs, reduce ? Kernel::REDUCE[reduce][2] : 0)
-      k.instance_variable_set(:@inputs, inputs)
-      k.instance_variable_set(:@reduce, reduce)
-      k
-    end
+    kernel_for(trace_tree(inputs, &block), inputs, reduce, kernel_codes(dtypes, inputs))
   end
 
   # Trace the block into GLSL without compiling it -- for tests and for showing
   # the generated shader on a slide.
-  def self.kernel_source(arity: nil, reduce: nil, &block)
+  def self.kernel_source(arity: nil, reduce: nil, dtypes: nil, &block)
     raise ArgumentError, "GPU.kernel_source requires a block" unless block
     check_reduce(reduce)
-    trace(kernel_inputs(arity, block), reduce, &block)
+    inputs = kernel_inputs(arity, block)
+    types = kernel_codes(dtypes, inputs).map { |c| TYPES[c] }
+    Kernel.source_for(trace_tree(inputs, &block), inputs, reduce, types)
   end
 
   # What GPU.fuse returns: an expression over whole arrays, traced once and
@@ -443,9 +857,10 @@ module GPU
   # not depend on the shapes themselves or on the numbers, which travel as
   # push constants.
   class Fused
-    def initialize(tree, arity)
+    def initialize(tree, arity, coords = false)
       @tree = tree
       @arity = arity
+      @coords = coords   # the block reads index(d), so every call needs the coordinates
       @kernels = {}   # signature -> GPU::Kernel
     end
 
@@ -460,7 +875,7 @@ module GPU
 
     # The GLSL a call with these arguments runs. Nothing is compiled.
     def glsl(*args)
-      Fused.source_for(@tree, signature(*args))
+      Fused.build(@tree, signature(*args))[0]
     end
 
     # The signatures compiled so far, e.g. ["2:bb", "0:es"].
@@ -470,39 +885,58 @@ module GPU
 
     # Called by #call the first time it sees a signature.
     def specialize(signature)
-      source = Fused.source_for(@tree, signature)
+      source, out_type = Fused.build(@tree, signature)
       arrays, words = Fused.layout_for(signature)
-      @kernels[signature] = GPU.fused_kernel(source, arrays, words)
+      @kernels[signature] = GPU.fused_kernel(source, arrays, words, TYPES.index(out_type))
     end
 
     def self.var_name(i)
       ["x", "y", "z", "w"][i] || "v#{i}"
     end
 
-    # "2:bes" -> [2, ["b", "e", "s"]]
+    # "2:bes" -> [2, ["b", "e", "s"], [:f32, :f32, :f32]]
+    # "0:es:bi" -> [0, ["e", "s"], [:u8, :weak]]
+    #
+    # The third part gives each argument's dtype (f, b, w, i for float32,
+    # uint8, uint16, int32) and is left out when every one is f. A number is
+    # f when it is passed as a float and i when it is passed as an int, which
+    # it is when it is an Integer and some array is an integer array.
     def self.parse(signature)
-      rank, kinds = signature.split(":")
-      [rank.to_i, (0...kinds.size).map { |i| kinds[i] }]
+      rank, kinds, dtypes = signature.split(":")
+      kinds = (0...kinds.size).map { |i| kinds[i] }
+      types = (0...kinds.size).map do |i|
+        type = TYPES["fbwi".index(dtypes ? dtypes[i] : "f")]
+        kinds[i] == "s" && type == :i32 ? :weak : type
+      end
+      [rank.to_i, kinds, types]
     end
 
     # [storage buffers for the inputs, 32-bit words of push constants]
     def self.layout_for(signature)
-      rank, kinds = parse(signature)
+      rank, kinds, _types = parse(signature)
       words = 1 + (rank > 1 ? rank - 1 : 0) +
               kinds.count("b") * rank + kinds.count("s")
       [kinds.size - kinds.count("s"), words]
     end
 
-    # One thread per element of the result. An argument is loaded as
+    def self.source_for(tree, signature)
+      build(tree, signature)[0]
+    end
+
+    # [GLSL, the result's type]. An argument is loaded as
     #   s: float x = pc.s0;
     #   e: float x = in0[idx];
     #   b: float x = in0[c0 * pc.st0_0 + c1 * pc.st0_1];
-    # where c0, c1, ... are the element's coordinates in the result.
-    def self.source_for(tree, signature)
-      rank, kinds = parse(signature)
-      gen = Codegen.new(1)
-      result = gen.expr(tree)
-      prelude = gen.lines.map { |l| "#{l}\n" }.join
+    # where c0, c1, ... are the element's coordinates in the result. The
+    # result has the type of the expression; an expression of numbers alone
+    # has the first array's.
+    def self.build(tree, signature)
+      rank, kinds, types = parse(signature)
+      vars = {}
+      kinds.each_index { |i| vars[var_name(i)] = types[i] }
+      first = (0...kinds.size).find { |i| kinds[i] != "s" }
+      gen = Codegen.new(1, vars, types[first], rank)
+      result, out_type = gen.result(tree)
 
       buffers = []
       shape = (1...rank).map { |d| "uint d#{d};" }
@@ -511,22 +945,28 @@ module GPU
       loads = []
       kinds.each_index do |i|
         name = var_name(i)
+        type = types[i]
         if kinds[i] == "s"
-          scalars << "float s#{i};"
-          loads << "float #{name} = pc.s#{i};"
+          scalars << "#{type == :weak ? 'int' : 'float'} s#{i};"
+          loads << "#{type == :weak ? 'int' : 'float'} #{name} = pc.s#{i};"
           next
         end
         slot = buffers.size
-        buffers << "layout(set = 0, binding = #{slot}) buffer Buf#{slot} { float in#{slot}[]; };"
+        buffers << "layout(set = 0, binding = #{slot}) buffer Buf#{slot} " \
+                   "{ #{Kernel::WORD[type]} in#{slot}[]; };"
+        at = "idx"
         if kinds[i] == "b"
           strides << (0...rank).map { |d| "uint st#{i}_#{d};" }.join(" ")
-          index = (0...rank).map { |d| "c#{d} * pc.st#{i}_#{d}" }.join(" + ")
-          loads << "float #{name} = in#{slot}[#{index}];"
-        else
-          loads << "float #{name} = in#{slot}[idx];"
+          at = (0...rank).map { |d| "c#{d} * pc.st#{i}_#{d}" }.join(" + ")
+          if type == :u8 || type == :u16
+            loads << "uint p#{i} = #{at};"   # a packed element reads its index twice
+            at = "p#{i}"
+          end
         end
+        loads << Kernel.declare(type, name, Kernel.load(type, "in#{slot}", at))
       end
-      buffers << "layout(set = 0, binding = #{buffers.size}) buffer BufOut { float result[]; };"
+      buffers << "layout(set = 0, binding = #{buffers.size}) buffer BufOut " \
+                 "{ #{Kernel::WORD[out_type]} result[]; };"
 
       # idx -> coordinates, innermost first. The outermost needs no extent.
       coords = []
@@ -540,8 +980,8 @@ module GPU
       end
 
       members = (["uint n;"] + shape + strides + scalars).map { |m| "    #{m}\n" }.join
-      body = (coords + loads).map { |l| "    #{l}\n" }.join
-      <<~GLSL
+      body = coords + loads + gen.lines.map { |l| l[4..-1] }
+      source = <<~GLSL
         #version 450
 
         layout(local_size_x = 256) in;
@@ -551,13 +991,9 @@ module GPU
         layout(push_constant) uniform PushConstants {
         #{members}} pc;
 
-        // generated by GPU.fuse (#{signature})
-        void main() {
-            uint idx = gl_GlobalInvocationID.x;
-            if (idx >= pc.n) { return; }
-        #{body}#{prelude}    result[idx] = #{result};
-        }
+        #{gen.helpers}#{Kernel.main('result', out_type, body, result, "GPU.fuse (#{signature})")}
       GLSL
+      [source.chomp, out_type]
     end
   end
 
@@ -577,34 +1013,40 @@ module GPU
             "or arity: for a block that takes any number; got #{n.inspect}"
     end
     vars = (0...n).map { |i| Expr.new(:var, [Fused.var_name(i)]) }
-    tree = Expr.numeric(KernelContext.new.instance_exec(*vars, &block), "a fused expression")
-    Fused.new(tree, n)
+    context = KernelContext.new
+    tree = Expr.numeric(context.instance_exec(*vars, &block), "a fused expression")
+    Fused.new(tree, n, context.reads_shape?)
   end
 
   # Fused kernels are shared by their source, like GPU.kernel's: two fused
   # objects that come to the same GLSL compile it once.
-  def self.fused_kernel(source, arrays, words)
+  def self.fused_kernel(source, arrays, words, out_code)
     @fused_cache ||= {}
-    @fused_cache[source] ||= Kernel.compile_fused(source, arrays, words)
+    @fused_cache[source] ||= Kernel.compile_fused(source, arrays, words, out_code)
   end
 
   class NArray
     # na.map { |x| x * 2 + sin(x) } -- the block becomes one GPU kernel, so the
-    # whole expression is a single dispatch no matter how long it is.
+    # whole expression is a single dispatch no matter how long it is. The
+    # kernel is compiled for this array's dtype.
     def map(&block)
-      GPU.kernel(arity: 1, &block).call(self)
+      raise ArgumentError, "map requires a block" unless block
+      GPU.kernel_for(GPU.trace_tree(1, &block), 1, nil, [GPU.dtype_code(self)]).call(self)
     end
 
     # na.map2(nb) { |x, y| x * y + 1 } -- two inputs, one dispatch.
     def map2(other, &block)
-      GPU.kernel(arity: 2, &block).call(self, other)
+      raise ArgumentError, "map2 requires a block" unless block
+      codes = [GPU.dtype_code(self), GPU.dtype_code(other)]
+      GPU.kernel_for(GPU.trace_tree(2, &block), 2, nil, codes).call(self, other)
     end
 
     # na.sum { |x| x * 2 + 1 } -- expression and reduction in one dispatch.
     # Without a block this is the C implementation from mruby-gpu-narray.
     alias sum_without_block sum
     def sum(&block)
-      block ? GPU.kernel(arity: 1, reduce: :sum, &block).call(self) : sum_without_block
+      return sum_without_block unless block
+      GPU.kernel_for(GPU.trace_tree(1, &block), 1, :sum, [GPU.dtype_code(self)]).call(self)
     end
 
     # na.dot(nb) -- inner product, one dispatch. The block captures nothing,

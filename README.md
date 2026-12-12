@@ -53,7 +53,7 @@ new node, so running the block builds an expression tree instead of computing an
 GPU::Expr.wrap(
   GPU::KernelContext.new.instance_exec(GPU::Expr.new(:var, ["x"])) { |x| x * 2 + 1 }
 )
-#=> (+ (* x 2.0) 1.0)
+#=> (+ (* x 2) 1)
 ```
 
 That tree is printed as GLSL, handed to `glslangValidator`, and the resulting SPIR-V
@@ -97,6 +97,8 @@ k.call(a)                            # or k.call(a, b)
 k.glsl                               # the exact GLSL that was compiled
 k.inputs                             # 1 or 2
 k.reduce                             # nil, :sum, :min or :max
+k = GPU.kernel(dtypes: GPU::UInt8) { |x| x + 1 }   # compiled for that dtype at once
+k.dtypes                             # the dtype codes it was compiled for, e.g. [1]
 
 GPU.kernel_source { |x| x }          # trace only, no compilation (tests, slides)
 
@@ -111,7 +113,9 @@ The NumPy and CuPy names for these are in [docs/numpy-mapping.md](docs/numpy-map
 Inside a block you have GLSL's element-wise built-ins under their GLSL names: `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`, `log`,
 `log2`, `sqrt`, `inversesqrt`, `abs`, `sign`, `floor`, `ceil`, `fract`, `radians`,
-`degrees`, `min`, `max`, `pow`, `mod`, `step`, `clamp`, `mix`, `smoothstep`.
+`degrees`, `min`, `max`, `pow`, `mod`, `step`, `clamp`, `mix`, `smoothstep`. You also
+have the element's position (`index`, `row`, `col`) and the conversions `float`, `uint8`,
+`uint16` and `int32`: see "Dtypes and the element's index".
 
 ### Control flow: where and iterate
 
@@ -145,6 +149,112 @@ a.map { |x| iterate(x, 20) { |g, i| (g + x / g) * 0.5 } }   # loop: a real GLSL 
     b[idx] = acc1;
 ```
 
+### Dtypes and the element's index
+
+A block works on arrays of every dtype mruby-gpu-narray has, in one to four dimensions,
+and the result has the first array's shape (the broadcast shape in `GPU.fuse`):
+
+```ruby
+img = GPU::UInt8.new(480, 640)                        # an image is [height, width]
+img.map { |x| where(x > 128, 255, 0) }                # a UInt8, [480, 640]
+img.map { |x| x / 255.0 }                             # an SFloat: an integer with a Float
+img.map { |x| uint8(x * 1.5) }                        # a UInt8 again: saturated at 255
+img.map { |x| where((row / 8 + col / 8) / 2 * 2 == row / 8 + col / 8, x, 0) }   # a checkerboard
+```
+
+**The result's dtype is the dtype of the block's expression**, by mruby-gpu-narray's
+promotion rules, applied at each operation:
+
+| In the block | Result |
+|---|---|
+| anything with an `SFloat` element or a Float (`x * 0.5`) | `SFloat` |
+| `UInt8` with `UInt16` | `UInt16` |
+| `UInt8` or `UInt16` with `Int32` | `Int32` |
+| an integer element with an Integer (`x + 1`) | the element's dtype |
+| `sin`, `sqrt`, `pow`, ... of anything | `SFloat` |
+| `abs`, `sign`, `min`, `max`, `clamp` | the dtype of their arguments |
+| `where(cond, a, b)` | the wider of `a` and `b`; the condition does not count |
+| `float(e)`, `uint8(e)`, `uint16(e)`, `int32(e)` | that dtype |
+| numbers alone (`7`, `index`, `row * 10 + col`) | the first array's dtype |
+
+An Integer, an Integer argument of `GPU.fuse`, `index`, `row`, `col` and the round `i`
+of `iterate` are numbers without a dtype. One takes the dtype of what it meets: `x + 1`
+is an integer addition for an integer `x` and a float addition for a float `x`. Where
+only such numbers meet (`7 / 2`, `index < 5`, a whole block), they are floats if the
+first array is a `GPU::SFloat` and integers otherwise. So over `GPU::SFloat` arrays
+everything is a float, as it was before this gem had other dtypes, and
+`where(x > 0, 7, 0) / 2` is 3.5 there and 3 over an integer array.
+
+**Integer arithmetic** is mruby-gpu-narray's. The shader computes in 32-bit signed
+integers and the store keeps the low bits, so `+`, `-` and `*` wrap around; `/` rounds
+toward negative infinity, like Ruby's `Integer#/`, and `x / 0` is 0. Because a block is
+one shader, the values in the middle of it have 32 bits and only the result wraps:
+`(x + y) / 2` over two `UInt8` arrays does not overflow. Write `uint8(x + y) / 2` to
+wrap in the middle, as NumPy would. An Integer among integers must fit in 32 bits
+(`RangeError`).
+
+**Conversions.** `uint8(e)`, `uint16(e)` and `int32(e)` of a float truncate toward zero
+and saturate, and NaN becomes 0; of an integer they keep the low bits. `float(e)` gives
+a float. These are the rules of `GPU::UInt8.cast`, inside the same dispatch.
+
+**In GLSL** an `SFloat` buffer is `float a[]` and an `Int32` buffer is `int a[]`. `UInt8`
+and `UInt16` are read from packed 32-bit words, as mruby-gpu-narray stores them, so no
+8-bit or 16-bit storage feature of the device is needed. A packed result is written a
+whole word at a time: one thread computes the four `UInt8` (or two `UInt16`) elements of
+its word, so that no two threads write the same word.
+
+```ruby
+puts GPU.kernel_source(dtypes: GPU::UInt8) { |x| where(x > 100, 255, 0) }
+```
+
+```glsl
+layout(set = 0, binding = 0) buffer BufA { uint a[]; };
+layout(set = 0, binding = 1) buffer BufB { uint b[]; };
+
+// generated by GPU.kernel
+int element(uint idx) {
+    int x = int((a[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xffu);
+    return ((x > 100) ? 255 : 0);
+}
+
+void main() {
+    uint word = gl_GlobalInvocationID.x;
+    if (word * 4u >= pc.n) { return; }
+    uint packed = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint idx = word * 4u + k;
+        if (idx >= pc.n) { break; }
+        packed |= (uint(element(idx)) & 0xffu) << (k * 8u);
+    }
+    b[word] = packed;
+}
+```
+
+**One kernel object, every dtype.** `a.map { }` compiles for the dtype of `a`.
+`GPU.kernel { }` compiles for `GPU::SFloat` unless `dtypes:` names other classes, and
+`Kernel#call` with arrays of other dtypes types the traced block again and compiles
+that variant once. `GPU.fuse` puts the dtypes into the signature (`"0:es:bi"`: a `UInt8`
+array and an Integer).
+
+**Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` convert each
+element's value to a float and return a Float, also for integer arrays. `a.sum` without
+a block is mruby-gpu-narray's, and exact.
+
+**The element's index** comes from three methods of the block's context:
+
+| | |
+|---|---|
+| `index` | the element's position in row-major order: 0, 1, 2, ... |
+| `index(d)` | its coordinate in dimension `d`, 0 for the outermost, up to `index(3)` |
+| `row`, `col` | `index(0)` and `index(1)`: y and x of an image `[height, width]` |
+
+They are numbers without a dtype, as above: floats in a block over `GPU::SFloat` (exact
+up to 2<sup>24</sup>), integers over integer arrays. A dimension the array does not have
+is 0, so `col` of a one-dimensional array is 0 and `row` is its index. In `GPU.fuse` they
+are the position in the result. The shape travels as push constants, so one shader
+serves every shape; a block that asks for no coordinate gets none. Because these are
+methods, a local variable named `row`, `col` or `index` outside the block hides them.
+
 ### GPU.fuse: whole arrays, broadcast
 
 `GPU.fuse` is this gem's `cupy.fuse`. The block is written for whole arrays, and a call
@@ -165,9 +275,9 @@ one dispatch: on an Apple M6, about 140 µs of GPU time for the 65,536 elements.
 
 **The call.** `GPU.fuse { |x, y| ... }` returns a `GPU::Fused`. `#call` takes as many
 arguments as the block has parameters (`#arity`); for a block that takes any number,
-say `GPU.fuse(arity: 3) { |*v| ... }`. Each argument is a `GPU::SFloat` or a number, in
-any mix, and at least one is an array; a block has at most 16 parameters. The result
-is a new `GPU::SFloat`.
+say `GPU.fuse(arity: 3) { |*v| ... }`. Each argument is an array or a number, in any
+mix, and at least one is an array; a block has at most 16 parameters. The result is a
+new array with the dtype of the block's expression.
 
 **Scalars** come both ways. A number passed to `#call` travels to the shader as a push
 constant, so changing it costs nothing. A local variable the block reads is read once,
@@ -228,9 +338,11 @@ a call is the shape arithmetic in C, one lookup, and one recorded dispatch: abou
 on an Apple M6, where tracing a block is about 20 µs and compiling a shader is tens
 of milliseconds, because glslangValidator is a process. Keep the fused object, rather than calling `GPU.fuse` in a loop.
 
-**The output** is `GPU::SFloat`, and so are the inputs for now: an array of another
-class raises `TypeError`, as does an argument that is neither an array nor a number.
-Integer arrays come with typed kernels.
+**Dtypes.** The arrays are `GPU::SFloat`, `GPU::UInt8`, `GPU::UInt16` or `GPU::Int32`,
+in any mix, and the result has the dtype of the block's expression, as in "Dtypes and
+the element's index". An Integer argument is a float among `GPU::SFloat` arrays, and an
+integer in the shader as soon as one array is an integer array. A `GPU::SComplex`, and
+an argument that is neither an array nor a number, raise `TypeError`.
 
 **How it relates to `map` and `GPU.kernel`.** All three trace the block with the same
 `GPU::Expr`, print it with the same code generator, and offer the same vocabulary
@@ -243,7 +355,7 @@ parameters stand for:
 | Shapes | the result has the first array's shape | broadcast by NumPy's rules |
 | Reductions | `reduce: :sum`, `:min`, `:max` | none |
 | The block is traced | on every `map`; once for a kept `GPU.kernel` | once, by `GPU.fuse` |
-| Compiled | once for each source | once for each signature |
+| Compiled | once for each source, which the dtypes are part of | once for each signature, which the dtypes are part of |
 
 `map` reads best for one array at hand; `GPU.kernel` is the element-wise kernel kept
 for reuse, and the only one with reductions; `GPU.fuse` is for expressions over several
@@ -269,8 +381,9 @@ precision -- the same arrangement as the base gem's `#sum`. Compared with
 ### Not yet
 
 One output. `map` and `GPU.kernel` take at most two inputs and do not broadcast;
-`GPU.fuse` has no reductions. `GPU::SFloat` only. No loop whose count depends on the
-data, and no indexing into neighbouring elements. A shader that fails to compile raises
+`GPU.fuse` has no reductions, and reductions are float32. No loop whose count depends
+on the data, and no indexing into neighbouring elements: a block knows its element's
+index, but reads only that element. A shader that fails to compile raises
 `GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
 every failure of the device or the driver; the classes are mruby-gpu-runtime's.
 Two arrays of different shapes in `map2` or a two-input `GPU.kernel` (`[2, 3]` with
@@ -340,7 +453,7 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 129/129 tests pass.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 215/215 tests pass.
 - **Raspberry Pi 5** — not yet run.
 
 ## License
