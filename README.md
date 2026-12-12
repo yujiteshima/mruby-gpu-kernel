@@ -506,6 +506,7 @@ glslang on the device.** Example 1 of
 | The first frame of `lowpass_loop.rb` (median, wall) | Compiled when it runs | Compiled when it is built |
 |---|---|---|
 | Apple M6, MoltenVK, mruby 4.0.0, 20 runs | 50.1 ms | 10.4 ms |
+| Raspberry Pi 5, V3D 7.1, mruby 4.0.0, 10 runs | 185.8 ms | 33.6 ms |
 
 Later frames take the same time either way: the kernel is kept after its first use.
 
@@ -752,7 +753,10 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 - **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 333/333 tests pass,
   and `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6) with a table.
-- **Raspberry Pi 5** — not yet run.
+- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, with tables made on the Mac
+  (the Pi's own Ruby is 3.2 and has no Prism): 333/333 tests pass, with and without a
+  table; `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no
+  GLSL compiler in reach, and writes the same files as with the run-time compile.
 
 ## License
 
