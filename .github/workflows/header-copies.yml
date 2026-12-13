@@ -1,4 +1,5 @@
-# Checks the copies of other gems' headers that this gem keeps.
+# Checks the copies of headers that this gem keeps: of other gems' headers,
+# and of its own.
 #
 # src/core/gpu_core.h is mruby-gpu-runtime's src/core/gpu_core.h as it is on
 # the runtime's main branch. The core builds against the copy when nothing of
@@ -7,6 +8,9 @@
 # copy is taken again, and the core checked against the new API, in a pull
 # request of this gem. gpu_kn_check_core() compares the versions when mruby
 # opens; this compares the text.
+#
+# test/spinel/table/gpu_kernel_aot.h is this gem's src/core/gpu_kernel_aot.h,
+# for the Spinel application with a table (test/spinel/README.md).
 #
 # It runs in every pull request, at each push to main, every Monday, so that
 # a change of the runtime's header shows up without a push here, and by hand
@@ -53,6 +57,29 @@ jobs:
             else
               diff -u "$copy" "$RUNNER_TEMP/runtime/$original" || true
               echo "::error file=$copy::$copy differs from $original on mruby-gpu-runtime's main. Copy it again, and check the core against it."
+              failed=$((failed + 1))
+            fi
+          done <<< "$copies"
+          [ "$failed" -eq 0 ]
+
+      - name: Compare the copies of this gem's own headers
+        # test/spinel/table/gpu_kernel_aot.h is src/core/gpu_kernel_aot.h: spin
+        # compiles the table of the Spinel application with -I of the
+        # application alone, where the table's #include <gpu_kernel_aot.h>
+        # finds the copy (test/spinel/README.md).
+        shell: bash
+        run: |
+          # <the copy> <this repository's file>
+          copies='test/spinel/table/gpu_kernel_aot.h src/core/gpu_kernel_aot.h'
+          failed=0
+          while read -r copy original; do
+            [ -n "$copy" ] || continue
+            if cmp -s "$copy" "$original"; then
+              echo "same as $original: $copy"
+              echo "$copy is $original" >> "$GITHUB_STEP_SUMMARY"
+            else
+              diff -u "$copy" "$original" || true
+              echo "::error file=$copy::$copy differs from $original. Copy it again."
               failed=$((failed + 1))
             fi
           done <<< "$copies"

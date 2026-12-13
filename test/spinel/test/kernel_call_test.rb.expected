@@ -41,3 +41,9 @@ glsl is the source: true
 call: [0, 1, 2, 3]
 inputs of a kernel from GLSL: nil
 precompiled?: false
+== a subclass of GPU::Kernel
+compile made a: CountedKernel
+its call: [0, 1, 2, 3]
+initialize ran, after compile: 0
+initialize ran, after new: 1
+the object of new: "uninitialized CountedKernel (expected GPU::Kernel)"

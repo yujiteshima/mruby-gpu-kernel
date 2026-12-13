@@ -86,3 +86,25 @@ show "glsl is the source", k.glsl == source
 show "call", ints(k.call(a), 1)
 show "inputs of a kernel from GLSL", k.inputs
 show "precompiled?", k.precompiled?
+
+puts "== a subclass of GPU::Kernel"
+# Its initialize runs in neither form for a kernel that compile makes (both
+# bindings allocate the object), and in both for new, which makes an object
+# without a kernel (README.md in test/spinel, "Rules for the programs").
+$initialized = 0
+class CountedKernel < GPU::Kernel
+  def initialize
+    $initialized += 1
+  end
+end
+ck = CountedKernel.compile(source, 1, 0)
+show "compile made a", ck.class
+show "its call", ints(ck.call(a), 1)
+show "initialize ran, after compile", $initialized
+empty = CountedKernel.new
+show "initialize ran, after new", $initialized
+begin
+  empty.call(a)
+rescue TypeError => e
+  show "the object of new", e.message
+end
