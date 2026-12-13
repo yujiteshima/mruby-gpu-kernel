@@ -357,18 +357,21 @@ module GPU
       raise TypeError, "a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new" unless kernels.is_a?(Hash)
       sig = GPU::KNative.gpu_kn_fuse_signature
       kernel = kernels[sig]
-      if kernel.nil?
-        kernel = specialize(sig)
-        # Ruby ran, and may have planned calls of its own: plan this one
-        # again. It is the same plan, unless the block changed an argument.
-        Fused.plan(self, args)
-        if GPU::KNative.gpu_kn_fuse_signature != sig
-          raise RuntimeError, "GPU.fuse: the arguments changed while the kernel for #{sig} was made"
-        end
-      end
+      kernel = specialize(sig) if kernel.nil?
       kernel = Kernel.kernel_arg(kernel)
       k = kernel.handle
       klass = Kernel.dtype_class(GPU::KNative.gpu_kn_out_dtype(k))
+      # Ruby may have run since the plan: #specialize, or the default of
+      # @kernels, which kernels[sig] runs for a signature the Hash does not
+      # hold. That Ruby may have planned calls of its own: plan this one
+      # again, whatever ran. It is the same plan, unless that Ruby changed an
+      # argument. Between this plan and the dispatch only the collect hook
+      # can run Ruby, while the core makes the result, and the core has
+      # taken the plan by then.
+      Fused.plan(self, args)
+      if GPU::KNative.gpu_kn_fuse_signature != sig
+        raise RuntimeError, "GPU.fuse: the arguments changed while the kernel for #{sig} was made"
+      end
       NArray.wrap(klass, GPU::KNative.gpu_kn_fuse_call(k))
     end
 

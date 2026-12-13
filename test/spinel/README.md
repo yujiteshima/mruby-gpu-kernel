@@ -6,11 +6,11 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 
 | Program | What it runs | mruby too |
 |---|---|---|
-| `fuse_test.rb` | `GPU.fuse` as Example 1 uses it (`example1/lowpass.rb` of mruby-gpu-examples): the mask over two broadcast frequency arrays, its signature, its GLSL, the class, shape and ones of the result | Yes |
+| `fuse_test.rb` | `GPU.fuse` as Example 1 uses it (`example1/lowpass.rb` of mruby-gpu-examples): the mask over two broadcast frequency arrays, its signature, its GLSL, the class, shape and ones of the result. Then a subclass of `GPU::Fused` whose `@kernels` has a default that calls another `GPU::Fused` first: each call dispatches its own arguments | Yes |
 | `kernel_call_test.rb` | `GPU::Kernel#call` with one and two arrays, `map`, `map2`, `iterate` (also within an `iterate`), the kernels made again for `UInt8`, `UInt16` and `Int32`, `dtypes:`, `row` and `col`, a kernel compiled from GLSL, and a subclass of `GPU::Kernel` | Yes |
 | `reduce_test.rb` | `sum { }`, and kernels of `reduce: :sum`, `:min` and `:max`, of one array and of two, with `where`; `dot`; arrays of many workgroups, of other dtypes, and empty ones | Yes |
 | `errors_test.rb` | Every error that the bindings raise, and those of the core that they pass on, class and message: `GPU::Kernel.compile`'s arguments, read as mruby reads them, and what the core checks; a compile error; `#call`; a `GPU::Kernel` without a kernel (`allocate`, `new`, `dup`, `clone`); the class methods; the tracer; `GPU::Fused#call` and `#signature_for` | Yes |
-| `glsl_test.rb` | 24 float literals, and the GLSL of 17 kernels: 11 from `GPU.kernel_source` (the vocabulary, `where`, `iterate` within `iterate`, dtypes, reductions, `row` and `col`) and 6 from `GPU.fuse`, of signatures of several kinds | Yes |
+| `glsl_test.rb` | 25 float literals, and the GLSL of 17 kernels: 11 from `GPU.kernel_source` (the vocabulary, `where`, `iterate` within `iterate`, dtypes, reductions, `row` and `col`) and 6 from `GPU.fuse`, of signatures of several kinds | Yes |
 | `memory_test.rb` | 1,500 rounds of `GPU.fuse`, `map` and a reduction over temporaries, with a collection every 64 rounds; 40 kernels compiled from GLSL and dropped; 50 `GPU::Fused` made and dropped; every result checked | Yes |
 | `table_test.rb` | A program without a table: its counts, its mode, and its kernels compiled when it runs | Yes |
 | `binding_test.rb` | What only the binding for Spinel has: `GPU::KNative`, `GPU::Kernel.wrap`, `#handle`, `#adopt` refusing a second kernel, copies without one, and the finalizer that gives a kernel's pipeline back | No |

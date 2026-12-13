@@ -1,10 +1,10 @@
-# The GLSL that the tracer prints, which is the key of the kernel cache and of
-# the table of kernels compiled when the program was built: it must be the
-# same bytes in both forms. Literals of Floats (the core prints them,
-# gpu_kn_float_literal), the kernel's vocabulary, where, iterate nested in
-# iterate, dtypes, reductions, row and col, and GPU.fuse for several kinds of
-# call. mruby runs this program too and must print the same bytes (README.md
-# in test/spinel).
+# The GLSL that the tracer prints, which the table of kernels compiled when
+# the program was built is keyed by, and whose literals are in the key of
+# the kernel cache: it must be the same bytes in both forms. Literals of
+# Floats (the core prints them, gpu_kn_float_literal), the kernel's
+# vocabulary, where, iterate nested in iterate, dtypes, reductions, row and
+# col, and GPU.fuse for several kinds of call. mruby runs this program too
+# and must print the same bytes (README.md in test/spinel).
 require "gpu_kernel" if RUBY_ENGINE == "spinel"
 
 def section(title, glsl)
@@ -14,7 +14,7 @@ end
 
 puts "== float literals"
 [0.01, 1.0, 0.0, -0.0, 2.5, 255.0, 0.1, 0.0001, 1.0e-5, -1.5e-7, 16777217.0, 1.0e15, 1.0e20,
- 100.0 / 3, 1.0 / 3, 1.0 / 255, 3.5e38, 1.0e-46, 1.0 + 3.0 * 2.0**-24].each do |f|
+ 100.0 / 3, 1.0 / 3, 1.0 / 255, 3.5e38, 1.0e-46, 1.0 + 3.0 * 2.0**-24, 2.0**87].each do |f|
   puts GPU::Kernel.float_literal(f)
 end
 puts GPU::Kernel.float_literal(1.0 / 0)
