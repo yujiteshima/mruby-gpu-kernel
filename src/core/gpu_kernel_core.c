@@ -914,7 +914,7 @@ long gpu_kn_float_literal(double value, char *out) {
     } else {
       KN_PUT('0');
     }
-    char exponent[8];
+    char exponent[16];   /* room for any int: gcc cannot see that x is small */
     snprintf(exponent, sizeof(exponent), "e%c%02d", x < 0 ? '-' : '+', x < 0 ? -x : x);
     for (const char *c = exponent; *c; c++) KN_PUT(*c);
   }
