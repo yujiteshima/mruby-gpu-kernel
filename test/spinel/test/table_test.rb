@@ -1,6 +1,7 @@
 # A program built without a table of kernels: the core's weak default, with
 # no kernels, is what it links. Every kernel is compiled when it is first
-# used. ../table/ is the same program in an application that has a table.
+# used. ../table/ is an application that has a table, with a program of its
+# own.
 # mruby runs this program too and must print the same bytes (README.md in
 # test/spinel).
 require "gpu_kernel" if RUBY_ENGINE == "spinel"

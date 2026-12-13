@@ -779,10 +779,10 @@ What each form has:
 
 | | mruby | Spinel |
 |---|---|---|
-| `GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`, `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages |
-| `GPU::Kernel.compile`, `#call`, `#precompiled?`, and the class methods of the table | Yes | Yes |
+| `GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`, `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
+| `GPU::Kernel.compile`, `#call`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
 | A table of kernels compiled when the program is built | `GPU_KERNEL_PRECOMPILE`, or `GPU_KERNEL_TABLE` ([above](#compiling-kernels-when-the-program-is-built)) | The table's C in the application's own package (below) |
-| The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, glsl)`, `#handle` |
+| The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, source)`, `#handle` |
 
 Both forms print the same GLSL for a block, to the byte, because the float literals come
 from the core (`gpu_kn_float_literal`). So a table traced by mruby serves a Spinel program.
@@ -800,8 +800,11 @@ without a table links instead: it compiles each kernel when it is first used, as
 mruby. [test/spinel/table](test/spinel/README.md#an-application-with-a-table) is such an
 application, and mruby built with its table file prints what it prints.
 
-Two things to know:
+Three things to know:
 
+- A Float on the left of an operator in a block, `2.0 * x`, raises TypeError in both forms
+  ([Two rules](#two-rules)), each with a message of its own: mruby's "GPU::Expr cannot be
+  converted to Float", and Spinel's "GPU::Expr can't be coerced into Float".
 - A subclass of `GPU::Kernel`: `compile` makes its object without `initialize`, and `new`
   calls it, in both forms (unlike the array classes of mruby-gpu-narray, whose `new` is C
   in mruby). An object of `new`, `allocate`, `dup` or `clone` has no kernel in either form,
@@ -809,9 +812,9 @@ Two things to know:
 - A program that Spinel compiles must be one it can type. Where a block of this gem meets
   a limit of Spinel's (at the commit CI builds), [test/spinel](test/spinel/README.md#rules-for-the-programs)
   says so. The one known today: an `iterate` within an `iterate`'s block, in `map` of an
-  array whose class Spinel cannot tell, such as one from `[]`, `cast` or an operation.
-  `GPU.kernel` takes that block, and so does `map` of an array from `new`, `zeros` or
-  `seq`.
+  array whose class Spinel does not know when it builds the program, such as one from `[]`,
+  `cast` or an operation. `GPU.kernel` and `GPU.fuse` take that block, and so does `map` of
+  an array from `new`, `zeros` or `seq`.
 
 The two bindings give the same answers because the core decides everything but the Ruby
 objects: the checks of a call, the plan of a fused call, the compile and the dispatch are
@@ -864,6 +867,11 @@ both gems unless `build_config.rb` already lists them.
   without `GPU_CORE_GC_STRESS=1`, and with a table; `test/aot/run.sh` (17/17) and
   `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL compiler in reach, and writes
   the same files as with the run-time compile. The core alone builds with `-Wall -Werror`.
+- **The Spinel form** — Spinel 4aba5e8. On macOS, `spin test` passes the eight programs of
+  [test/spinel](test/spinel/README.md) and the application with a table, with and without
+  `GPU_CORE_GC_STRESS=1`, and AddressSanitizer reports nothing in them. On the Raspberry
+  Pi 5, the nine programs, packed on the Mac, build with `make` and print the same bytes,
+  with and without the switch.
 
 ## License
 
