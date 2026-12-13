@@ -875,8 +875,8 @@ both gems unless `build_config.rb` already lists them.
 - **The Spinel form** — Spinel 4aba5e8. On macOS, `spin test` passes the eight programs of
   [test/spinel](test/spinel/README.md) and the application with a table, with and without
   `GPU_CORE_GC_STRESS=1`, and AddressSanitizer reports nothing in them. On the Raspberry
-  Pi 5, the nine programs, packed on the Mac, build with `make` and print the same bytes,
-  with and without the switch.
+  Pi 5, the nine programs of this gem at 531b9ab, packed on the Mac, build with `make` and
+  print the same bytes, with and without the switch.
 
 ## License
 

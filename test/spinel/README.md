@@ -164,9 +164,9 @@ A pack holds the absolute paths of the machine that made it, in its
 generated C. Git ignores `bin/`, `build/` and `.cache/` here. Never commit a
 pack.
 
-The nine programs, packed on macOS, build with `make -j2` and print their
-`.expected` on a Raspberry Pi 5 (V3D 7.1, gcc 13.3), with and without the
-stress switch, and `hits_test` also with no GLSL compiler.
+The nine programs at 531b9ab, packed on macOS, build with `make -j2` and
+print their `.expected` on a Raspberry Pi 5 (V3D 7.1, gcc 13.3), with and
+without the stress switch, and `hits_test` also with no GLSL compiler.
 
 ## Rules for the programs
 
