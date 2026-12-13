@@ -167,8 +167,8 @@ assert_near("sum { x * 2 + 1 } over 1000 elements", 1_000_000.0,
             GPU::SFloat.new(1000).seq.sum { |x| x * 2 + 1 })
 assert_near("sum without a block still works", 3.0, GPU::SFloat[1, 2].sum)
 # Without a block, sum hands its arguments to mruby-gpu-narray's sum, such as
-# the axis: of mruby-gpu-narray#16. A stand-in for that sum, on one array,
-# records what it gets, so this holds whatever narray's sum takes.
+# the axis: that mruby-gpu-narray#16 asks for. A stand-in for that sum, on one
+# array, records what it gets, so this holds whatever narray's sum takes.
 recorder = GPU::SFloat[1, 2]
 def recorder.sum_without_block(*args, **kw)
   [args, kw]
