@@ -166,6 +166,24 @@ end
 assert_near("sum { x * 2 + 1 } over 1000 elements", 1_000_000.0,
             GPU::SFloat.new(1000).seq.sum { |x| x * 2 + 1 })
 assert_near("sum without a block still works", 3.0, GPU::SFloat[1, 2].sum)
+# Without a block, sum hands its arguments to mruby-gpu-narray's sum, such as
+# the axis: of mruby-gpu-narray#16. A stand-in for that sum, on one array,
+# records what it gets, so this holds whatever narray's sum takes.
+recorder = GPU::SFloat[1, 2]
+def recorder.sum_without_block(*args, **kw)
+  [args, kw]
+end
+passed = begin
+  [recorder.sum(1, axis: 0), recorder.sum]
+rescue ArgumentError => e
+  "ArgumentError: #{e.message}"
+end
+assert_true("sum without a block passes its arguments on",
+            passed == [[[1], {axis: 0}], [[], {}]], passed.inspect)
+assert_raise_with("sum with a block and an axis -> ArgumentError", ArgumentError,
+                  "takes no arguments") do
+  GPU::SFloat[1, 2].sum(axis: 0) { |x| x }
+end
 assert_near("dot product", 32.0, GPU::SFloat[1, 2, 3].dot(GPU::SFloat[4, 5, 6]))
 assert_near("kernel(reduce: :sum) { |x, y| } is the dot product", 32.0,
             GPU.kernel(reduce: :sum) { |x, y| x * y }.call(GPU::SFloat[1, 2, 3], GPU::SFloat[4, 5, 6]))
