@@ -654,12 +654,13 @@ long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, d
 /* ---- GPU.fuse ----
  *
  * The arguments of the call that is being made, and its plan. One of each
- * for the process: a call is made in one go, and a binding that runs Ruby in
- * between makes them again (gpu_kernel_core.h). */
+ * for the process: a binding makes them again after any Ruby that runs
+ * between the plan and the call (gpu_kernel_core.h), and a call uses its
+ * plan once. */
 
 static gpu_kernel_fuse_arg fuse_args[GPU_KN_FUSE_MAX_ARGS];
 static int fuse_argc = 0;
-static gpu_core_buffer *fuse_bufs[GPU_KN_FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
+static gpu_core_buffer *fuse_bufs[GPU_KN_FUSE_MAX_ARGS];   /* the arrays, in the list's order */
 static int fuse_arrays = 0;    /* arguments of the list that are arrays */
 static int fuse_buffers = 0;   /* of those, the ones that have a buffer */
 static gpu_kernel_fuse_plan fuse_plan_now;
@@ -684,6 +685,8 @@ void gpu_kn_args_reset(void) {
   fuse_buffers = 0;
   fuse_planned = 0;
   fuse_plan_now.sig[0] = '\0';
+  /* No pointer to an array outlives the list: the array may be gone. */
+  memset(fuse_bufs, 0, sizeof(fuse_bufs));
 }
 
 /* The next argument of the list, cleared, or NULL with the failure
@@ -800,42 +803,52 @@ long gpu_kn_fuse_check_device(void) {
 }
 
 gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k) {
-  const gpu_kernel_fuse_plan *plan = &fuse_plan_now;
   if (!fuse_planned) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_fuse_call: no plan");
     return NULL;
   }
-  if (!k || !k->fused || k->inputs != plan->arrays || k->words != plan->nwords) {
+  /* A plan serves one call. Take it and its arrays, and empty the list,
+   * before anything else: gpu_core_buffer_create() below may run the
+   * runtime's collect hook, which can run Ruby (finalizers, in Spinel), and
+   * that Ruby can make a list and a plan of its own. A binding that calls
+   * again without making the list again gets "no plan", and not the arrays
+   * of an earlier call, which may be gone. The runtime reads the buffers
+   * and the push constants while it records the dispatch. */
+  const gpu_kernel_fuse_plan plan = fuse_plan_now;
+  gpu_core_buffer *bufs[GPU_KN_FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
+  memcpy(bufs, fuse_bufs, sizeof(fuse_bufs));
+  const int described = fuse_buffers != fuse_arrays;
+  gpu_kn_args_reset();
+
+  if (!k || !k->fused || k->inputs != plan.arrays || k->words != plan.nwords) {
     gpu_core_fail(GPU_CORE_RUNTIME,
       "GPU.fuse: the kernel for %s does not fit the call (%d arrays, %d words)",
-      plan->sig, plan->arrays, plan->nwords);
+      plan.sig, plan.arrays, plan.nwords);
     return NULL;
   }
-  if (fuse_buffers != fuse_arrays) {
+  if (described) {
     gpu_core_fail(GPU_CORE_ARGUMENT,
       "gpu_kn_fuse_call: the arguments describe arrays that have no buffer (gpu_kn_args_add_shape)");
     return NULL;
   }
 
   gpu_core_buffer *out = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, k->out_dtype,
-                                                plan->ndim, plan->shape[0], plan->shape[1],
-                                                plan->shape[2], plan->shape[3]);
+                                                plan.ndim, plan.shape[0], plan.shape[1],
+                                                plan.shape[2], plan.shape[3]);
   if (!out) return NULL;
 
   const uint32_t per = elements_per_thread(k->out_dtype);
-  fuse_bufs[plan->arrays] = out;
+  bufs[plan.arrays] = out;
   gpu_core_dispatch_desc dispatch;
   memset(&dispatch, 0, sizeof(dispatch));
   dispatch.pipeline = k->pipeline;
-  dispatch.buffers = fuse_bufs;
-  dispatch.buffer_count = (uint32_t)plan->arrays + 1;
-  dispatch.push_constants = plan->words;
-  dispatch.push_constant_size = (uint32_t)plan->nwords * sizeof(uint32_t);
-  dispatch.groups[0] = (uint32_t)(((plan->count + per - 1) / per + 255) / 256);
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)plan.arrays + 1;
+  dispatch.push_constants = plan.words;
+  dispatch.push_constant_size = (uint32_t)plan.nwords * sizeof(uint32_t);
+  dispatch.groups[0] = (uint32_t)(((plan.count + per - 1) / per + 255) / 256);
   dispatch.label = "fuse";
-  const long status = gpu_core_dispatch(&dispatch);
-  fuse_bufs[plan->arrays] = NULL;
-  if (status != 0) {
+  if (gpu_core_dispatch(&dispatch) != 0) {
     gpu_core_buffer_release(out);
     return NULL;
   }

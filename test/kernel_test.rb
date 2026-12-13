@@ -381,6 +381,38 @@ assert_ary("a Ruby method that builds the expression is the way to reuse one", [
              GPU.fuse { |s, a, b| minus.call(a, b) * s }.call(2.0, GPU::SFloat[10, 20], GPU::SFloat[1, 2]).to_a
            end)
 
+# Finding a call's kernel can run Ruby: #specialize, and the default of the
+# Hash in @kernels, which a subclass may give one. That Ruby can call another
+# GPU::Fused, which plans a call of its own. The call plans again after the
+# lookup, so it dispatches its own arguments, and not the other call's,
+# which may be gone (under GPU_CORE_GC_STRESS=1 they were, and the dispatch
+# read freed memory).
+class LazyFused < GPU::Fused
+  def initialize(*args)
+    super
+    @kernels = Hash.new { |h, sig| h[sig] = specialize(sig) }
+  end
+end
+class WarmFused < GPU::Fused
+  OTHER = GPU.fuse { |x| x * 100 }
+  attr_reader :warmed
+  def initialize(*args)
+    super
+    @kernels = Hash.new do |h, sig|
+      @warmed = OTHER.call(GPU::SFloat[7, 8, 9, 10]).to_a
+      h[sig] = specialize(sig)
+    end
+  end
+end
+assert_ary("a GPU::Fused whose @kernels has a default", [2.0, 3.0, 4.0, 5.0],
+           LazyFused.new(GPU.fuse { |x| x + 1 }.expr, 1).call(GPU::SFloat[1, 2, 3, 4]).to_a)
+warm = WarmFused.new(GPU.fuse { |x| x + 1 }.expr, 1)
+assert_ary("a default that calls another GPU::Fused first: the call is still its own",
+           [2.0, 3.0, 4.0, 5.0], warm.call(GPU::SFloat[1, 2, 3, 4]).to_a)
+assert_ary("...and so is the other one", [700.0, 800.0, 900.0, 1000.0], warm.warmed)
+assert_ary("...and the next call, which finds the kernel", [2.0, 3.0, 4.0, 5.0],
+           warm.call(GPU::SFloat[1, 2, 3, 4]).to_a)
+
 # Infinity and NaN have no GLSL literal. Only storing them is checked: what
 # arithmetic does with them is the device's (x + Infinity is 0.0 on Metal).
 inf = Float::INFINITY

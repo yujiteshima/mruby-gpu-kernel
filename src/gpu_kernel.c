@@ -331,13 +331,6 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   mrb_value kernel = mrb_hash_get(mrb, kernels, sig);
   if (mrb_nil_p(kernel)) {
     kernel = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "specialize"), 1, &sig);
-    /* Ruby ran, and may have planned calls of its own: plan this one again.
-     * It is the same plan, unless the block changed an argument. */
-    fuse_plan(mrb, self, args, argc);
-    if (strcmp(gpu_kn_fuse_signature(), RSTRING_PTR(sig)) != 0) {
-      mrb_raisef(mrb, E_RUNTIME_ERROR,
-        "GPU.fuse: the arguments changed while the kernel for %v was made", sig);
-    }
   }
   gpu_kernel *k = kernel_get(mrb, kernel);
 
@@ -345,6 +338,17 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
    * before the array exists, because the lookup can raise and nothing would
    * free the array then. */
   struct RClass *klass = dtype_class(mrb, gpu_kn_out_dtype(k));
+
+  /* Ruby may have run since the plan: #specialize, or the default of
+   * @kernels, which mrb_hash_get runs for a signature the Hash does not
+   * hold. That Ruby may have planned calls of its own: plan this one again,
+   * whatever ran. It is the same plan, unless that Ruby changed an
+   * argument. Nothing after this runs Ruby. */
+  fuse_plan(mrb, self, args, argc);
+  if (strcmp(gpu_kn_fuse_signature(), RSTRING_PTR(sig)) != 0) {
+    mrb_raisef(mrb, E_RUNTIME_ERROR,
+      "GPU.fuse: the arguments changed while the kernel for %v was made", sig);
+  }
   gpu_mrb_collect_for(mrb);
   gpu_core_buffer *out = gpu_kn_fuse_call(k);
   if (!out) gpu_mrb_raise_last(mrb);
