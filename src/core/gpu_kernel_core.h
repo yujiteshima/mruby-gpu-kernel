@@ -160,12 +160,16 @@ long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, d
  * NumPy's rules. Its arguments go into a list, one call each, because the
  * FFI passes no list of pointers. The plan made from the list (the
  * signature, the result's shape and the push constants) is the core's until
- * the next plan. src/core/gpu_kernel_fuse.h describes the rule.
+ * the next list, or the call. src/core/gpu_kernel_fuse.h describes the rule.
  *
  * A binding makes the calls in this order: the arity, the list, the plan,
  * the device, and then, with the kernel for the plan's signature, the call.
- * Ruby that runs in between (GPU::Fused#specialize) may make plans of its
- * own, so after it the binding makes the list and the plan again. */
+ * Finding that kernel can run Ruby: GPU::Fused#specialize, and the default
+ * of the Hash in @kernels, which a subclass may give one. That Ruby can make
+ * a list and a plan of its own (it can call another GPU::Fused), so the
+ * binding makes the list and the plan again after the lookup, whatever it
+ * ran, and checks that the signature is the same. A plan serves one call:
+ * gpu_kn_fuse_call() empties the list. */
 
 #define GPU_KN_FUSE_MAX_ARGS 16
 #define GPU_KN_FUSE_MAX_DIMS 4   /* GPU_CORE_MAX_DIMS */
@@ -212,28 +216,36 @@ long gpu_kn_fuse_check_device(void);
 /* Dispatch `k`, the kernel of the last plan's signature: a new array of the
  * broadcast shape and the kernel's dtype, which the caller owns, or NULL.
  * GPU_CORE_RUNTIME for a kernel that does not fit the plan. The arrays of
- * the list are the plan's, and the list is not changed. */
+ * the list are the plan's. The call takes the plan and empties the list
+ * first, whether it then succeeds or not: a call without a new list and a
+ * new plan fails with GPU_CORE_ARGUMENT ("no plan"), and a collection that
+ * the call starts (it makes the result) can make plans of its own. */
 gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k);
 
 /* ---- Float literals ----
  *
  * The literal for a Ruby Float in GLSL. Both forms print it here, so the
- * text is the same in both, and so is the key of the kernel cache and of
- * the table, while Float#to_s differs between them (mruby prints 100.0 / 3
- * as 33.3333333333333, CRuby and Spinel as 33.333333333333336).
+ * text is the same in both, while Float#to_s differs between them (mruby
+ * prints 100.0 / 3 as 33.3333333333333, CRuby and Spinel as
+ * 33.333333333333336), and between versions of mruby (4.0.0 prints Math::E
+ * as 2.71828182845905, 3.4.0 as 2.71828182845904). The text is part of the
+ * GLSL, which the table and the cache of GPU.fuse's kernels are keyed by,
+ * and of Expr#key, which the cache of GPU.kernel's kernels is keyed by.
  *
- * The value is the float32 nearest to the Float, which is what a shader
- * computes with, and what an SFloat array stores for the Float (a value
- * halfway between two float32 values goes to the even one):
+ * The text depends only on the float32 nearest to the Float, which is what
+ * a shader computes with, and what an SFloat array stores for the Float (a
+ * value halfway between two float32 values goes to the even one). So one
+ * float32 has one text, and two Floats with the same float32 give the same
+ * GLSL and the same cached kernel:
  *
- *   - a whole number of less than 1e15 is printed whole, as mruby prints
- *     it ("2.0", "255.0", "16777217.0"): the float32 nearest to it is the
- *     float32 nearest to the Float;
- *   - any other number is the shortest decimal that reads back as that
- *     float32 both when it is read straight into a float32 and when it is
- *     read into a double that is then rounded, as glslang reads it
- *     ("0.01", "33.333332"), in the notation of Float#to_s: fixed from 1e-4
- *     to 1e15, and "1.0e-05" outside;
+ *   - a float32 that is a whole number below 1e15 is printed whole, all its
+ *     digits, as mruby prints such a Float ("2.0", "255.0", "4294967296.0",
+ *     and "16777216.0" for 16777217.0, whose float32 it is);
+ *   - any other float32 is the shortest decimal that reads back as it both
+ *     when it is read straight into a float32 and when it is read into a
+ *     double that is then rounded, as glslang reads it ("0.01", "33.333332"),
+ *     in the notation of Float#to_s: fixed from 1e-4 to 1e15, and "1.0e-05"
+ *     outside;
  *   - NaN, and a Float whose float32 is infinite, have no literal in GLSL:
  *     uintBitsToFloat(0x7FC00000u), (0x7F800000u) or (0xFF800000u).
  *

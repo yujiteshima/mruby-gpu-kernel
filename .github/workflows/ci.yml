@@ -254,9 +254,10 @@ jobs:
   # mruby.h fails here. The include path is src/core/ alone, which holds a
   # copy of the runtime's gpu_core.h (header-copies.yml compares it with the
   # runtime's). Then it links the objects with the runtime's core, from its
-  # main branch, and an empty main(): the core needs nothing from the
-  # binding, and a program without a table of kernels links with the core's
-  # weak default.
+  # main branch, and test/core/plan_once.c, which has no mruby either: the
+  # core needs nothing from the binding, and a program without a table of
+  # kernels links with the core's weak default. The program runs the core's
+  # checks that need no device.
   core:
     name: Build the core alone (${{ matrix.cc }})
     runs-on: ubuntu-24.04
@@ -294,7 +295,7 @@ jobs:
           echo "The core alone, $CC: ${#files[@]} files, $failed failed" >> "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]
 
-      - name: Link the objects with the runtime's core and an empty main()
+      - name: Link the objects with the runtime's core, and run the checks that need no device
         shell: bash
         run: |
           git clone --quiet --depth 1 --branch main \
@@ -305,10 +306,12 @@ jobs:
             "$CC" -std=gnu99 -O2 -I"$RUNNER_TEMP/runtime/src/core" -c "$file" \
               -o "$RUNNER_TEMP/runtime-core/$(basename "$file" .c).o"
           done
-          echo 'int main(void) { return 0; }' > "$RUNNER_TEMP/core-main.c"
-          "$CC" "$RUNNER_TEMP/core-main.c" "$RUNNER_TEMP"/core/*.o "$RUNNER_TEMP"/runtime-core/*.o \
+          "$CC" -std=gnu99 -O2 -Wall -Werror -Isrc/core -c test/core/plan_once.c \
+            -o "$RUNNER_TEMP/plan_once.o"
+          "$CC" "$RUNNER_TEMP/plan_once.o" "$RUNNER_TEMP"/core/*.o "$RUNNER_TEMP"/runtime-core/*.o \
             -lvulkan -lm -o "$RUNNER_TEMP/core-alone"
           echo "linked: the core with the runtime's core and -lvulkan"
+          "$RUNNER_TEMP/core-alone"
 
   # The binding for Spinel (gpu_kernel.rb), on lavapipe: `spin test` in
   # test/spinel, the programs of both forms and binding_test.rb, and in

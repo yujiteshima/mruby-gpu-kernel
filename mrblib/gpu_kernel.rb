@@ -84,11 +84,13 @@ module GPU
 
     # GLSL reads a bare 2 as an int, which will not implicitly convert in every
     # position, so every literal is emitted as a float. The core prints it
-    # (gpu_kn_float_literal): the float32 nearest to the Float, as the
-    # shortest decimal that reads back as it ("0.01", "33.333332"), or whole
-    # ("2.0"). Not Float#to_s, which prints another text in each form of the
-    # gem, while the text is the key of the kernel cache and of the table.
-    # Infinity and NaN have no literal in GLSL: they are given by their bits.
+    # (gpu_kn_float_literal): the float32 nearest to the Float, whole when it
+    # is a whole number ("2.0"), else as the shortest decimal that reads back
+    # as it ("0.01", "33.333332"). Not Float#to_s, which prints another text
+    # in each form of the gem and in each version of mruby, while the text is
+    # in the GLSL, which the table is keyed by, and in #key, which
+    # GPU.kernel's cache is keyed by. Infinity and NaN have no literal in
+    # GLSL: they are given by their bits.
     def self.literal(f)
       GPU::Kernel.float_literal(f)
     end

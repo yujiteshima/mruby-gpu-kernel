@@ -654,12 +654,13 @@ long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, d
 /* ---- GPU.fuse ----
  *
  * The arguments of the call that is being made, and its plan. One of each
- * for the process: a call is made in one go, and a binding that runs Ruby in
- * between makes them again (gpu_kernel_core.h). */
+ * for the process: a binding makes them again after any Ruby that runs
+ * between the plan and the call (gpu_kernel_core.h), and a call uses its
+ * plan once. */
 
 static gpu_kernel_fuse_arg fuse_args[GPU_KN_FUSE_MAX_ARGS];
 static int fuse_argc = 0;
-static gpu_core_buffer *fuse_bufs[GPU_KN_FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
+static gpu_core_buffer *fuse_bufs[GPU_KN_FUSE_MAX_ARGS];   /* the arrays, in the list's order */
 static int fuse_arrays = 0;    /* arguments of the list that are arrays */
 static int fuse_buffers = 0;   /* of those, the ones that have a buffer */
 static gpu_kernel_fuse_plan fuse_plan_now;
@@ -684,6 +685,8 @@ void gpu_kn_args_reset(void) {
   fuse_buffers = 0;
   fuse_planned = 0;
   fuse_plan_now.sig[0] = '\0';
+  /* No pointer to an array outlives the list: the array may be gone. */
+  memset(fuse_bufs, 0, sizeof(fuse_bufs));
 }
 
 /* The next argument of the list, cleared, or NULL with the failure
@@ -800,42 +803,52 @@ long gpu_kn_fuse_check_device(void) {
 }
 
 gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k) {
-  const gpu_kernel_fuse_plan *plan = &fuse_plan_now;
   if (!fuse_planned) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_fuse_call: no plan");
     return NULL;
   }
-  if (!k || !k->fused || k->inputs != plan->arrays || k->words != plan->nwords) {
+  /* A plan serves one call. Take it and its arrays, and empty the list,
+   * before anything else: gpu_core_buffer_create() below may run the
+   * runtime's collect hook, which can run Ruby (finalizers, in Spinel), and
+   * that Ruby can make a list and a plan of its own. A binding that calls
+   * again without making the list again gets "no plan", and not the arrays
+   * of an earlier call, which may be gone. The runtime reads the buffers
+   * and the push constants while it records the dispatch. */
+  const gpu_kernel_fuse_plan plan = fuse_plan_now;
+  gpu_core_buffer *bufs[GPU_KN_FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
+  memcpy(bufs, fuse_bufs, sizeof(fuse_bufs));
+  const int described = fuse_buffers != fuse_arrays;
+  gpu_kn_args_reset();
+
+  if (!k || !k->fused || k->inputs != plan.arrays || k->words != plan.nwords) {
     gpu_core_fail(GPU_CORE_RUNTIME,
       "GPU.fuse: the kernel for %s does not fit the call (%d arrays, %d words)",
-      plan->sig, plan->arrays, plan->nwords);
+      plan.sig, plan.arrays, plan.nwords);
     return NULL;
   }
-  if (fuse_buffers != fuse_arrays) {
+  if (described) {
     gpu_core_fail(GPU_CORE_ARGUMENT,
       "gpu_kn_fuse_call: the arguments describe arrays that have no buffer (gpu_kn_args_add_shape)");
     return NULL;
   }
 
   gpu_core_buffer *out = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, k->out_dtype,
-                                                plan->ndim, plan->shape[0], plan->shape[1],
-                                                plan->shape[2], plan->shape[3]);
+                                                plan.ndim, plan.shape[0], plan.shape[1],
+                                                plan.shape[2], plan.shape[3]);
   if (!out) return NULL;
 
   const uint32_t per = elements_per_thread(k->out_dtype);
-  fuse_bufs[plan->arrays] = out;
+  bufs[plan.arrays] = out;
   gpu_core_dispatch_desc dispatch;
   memset(&dispatch, 0, sizeof(dispatch));
   dispatch.pipeline = k->pipeline;
-  dispatch.buffers = fuse_bufs;
-  dispatch.buffer_count = (uint32_t)plan->arrays + 1;
-  dispatch.push_constants = plan->words;
-  dispatch.push_constant_size = (uint32_t)plan->nwords * sizeof(uint32_t);
-  dispatch.groups[0] = (uint32_t)(((plan->count + per - 1) / per + 255) / 256);
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)plan.arrays + 1;
+  dispatch.push_constants = plan.words;
+  dispatch.push_constant_size = (uint32_t)plan.nwords * sizeof(uint32_t);
+  dispatch.groups[0] = (uint32_t)(((plan.count + per - 1) / per + 255) / 256);
   dispatch.label = "fuse";
-  const long status = gpu_core_dispatch(&dispatch);
-  fuse_bufs[plan->arrays] = NULL;
-  if (status != 0) {
+  if (gpu_core_dispatch(&dispatch) != 0) {
     gpu_core_buffer_release(out);
     return NULL;
   }
@@ -843,6 +856,20 @@ gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k) {
 }
 
 /* ---- Float literals ---- */
+
+/* 1 when the decimal `m` * 10 ** `k`, negative when `negative` is not 0,
+ * reads back as f both ways a compiler may read it: straight into a
+ * float32, and into a double that is then rounded to a float32, as glslang
+ * does. The two differ for a decimal that lies very near the middle between
+ * two float32 values. The text has no decimal point, so the locale does not
+ * matter. */
+static int kn_reads_back(int negative, long long m, int k, float f) {
+  char text[48];   /* room for any long long and int: gcc cannot see that m and k are small */
+  snprintf(text, sizeof(text), "%s%llde%d", negative ? "-" : "", m, k);
+  const float back = strtof(text, NULL);
+  const float twice = (float)strtod(text, NULL);
+  return memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0;
+}
 
 long gpu_kn_float_literal(double value, char *out) {
   if (!out) return 0;
@@ -852,37 +879,65 @@ long gpu_kn_float_literal(double value, char *out) {
     return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE,
                     f > 0 ? "uintBitsToFloat(0x7F800000u)" : "uintBitsToFloat(0xFF800000u)");
   }
-  /* A whole number as mruby prints it: exact, so its float32 is the one
-   * nearest to the Float. -0.0 stays "-0.0". */
-  if (value == trunc(value) && fabs(value) < 1e15) {
-    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", value);
+  /* A float32 that is a whole number below 1e15 is printed whole, all its
+   * digits, as mruby prints such a Float: the text is exactly f. It is f's
+   * value, not the Float's: 16777217.0, whose float32 is 16777216, is
+   * "16777216.0", so that one float32 has one text. -0.0 stays "-0.0". */
+  const double whole = (double)f;
+  if (whole == trunc(whole) && fabs(whole) < 1e15) {
+    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", whole);
   }
 
-  /* The shortest decimal that reads back as f: one to nine digits. It must
-   * read back as f both ways a compiler may read it: straight into a
-   * float32, and into a double that is then rounded to a float32, as
-   * glslang does. The two differ for a decimal that lies very near the
-   * middle between two float32 values (0x15ae43fd, whose shortest decimal
-   * is 7.038531e-26, is one), and the shortest decimal can be one. Nine
-   * digits always read back as f both ways. */
-  char e[GPU_KN_FLOAT_LITERAL_SIZE];
-  for (int precision = 0; precision < 9; precision++) {
-    snprintf(e, sizeof(e), "%.*e", precision, (double)f);
-    const float back = strtof(e, NULL);
-    const float twice = (float)strtod(e, NULL);
-    if (memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0) break;
+  /* Any other float32 is the shortest decimal that reads back as it, both
+   * ways (kn_reads_back): one to nine digits. A decimal that strtof alone
+   * reads back can fail through a double (0x15ae43fd, whose shortest
+   * decimal is 7.038531e-26, is one); nine digits always read back both
+   * ways. Of each length, the nearest decimal is tried first, and then its
+   * other neighbour, on the other side of f. At a power of two the float32
+   * values below f are closer together than those above, so the decimals
+   * that read back as f reach further above it than below it, and the
+   * nearest one can miss where the other one reads back: 2**87 is
+   * 1.5474251e+26, and the nearest decimal of 8 digits, 1.5474250e+26,
+   * misses. The decimals that read back as f are an interval around it,
+   * so if the nearest misses, at most one neighbour can read back: both
+   * are tried, and which side of f the nearest is on needs no test. */
+  int negative = 0, x = 0;
+  long long m = 0;           /* the digits, p + 1 of them: m * 10 ** (x - p) */
+  long long low = 1;         /* 10 ** p, the least m of p + 1 digits */
+  for (int p = 0; p < 9; p++, low *= 10) {
+    char e[GPU_KN_FLOAT_LITERAL_SIZE];
+    snprintf(e, sizeof(e), "%.*e", p, (double)f);
+    /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the
+     * locale's decimal point is. */
+    const char *s = e;
+    negative = *s == '-';
+    if (negative) s++;
+    m = 0;
+    for (; *s && *s != 'e' && *s != 'E'; s++) {
+      if (*s >= '0' && *s <= '9') m = m * 10 + (*s - '0');
+    }
+    x = *s ? atoi(s + 1) : 0;
+    if (p == 8 || kn_reads_back(negative, m, x - p, f)) break;
+    /* The neighbour above: past 9.99...9 it is 1.00...0 of the next power
+     * of ten. */
+    if (m + 1 == low * 10) {
+      if (kn_reads_back(negative, low, x + 1 - p, f)) { m = low; x++; break; }
+    } else if (kn_reads_back(negative, m + 1, x - p, f)) {
+      m++;
+      break;
+    }
+    /* The neighbour below: under 1.00...0 it is 9.99...9 of the power of
+     * ten below. */
+    if (m == low) {
+      if (kn_reads_back(negative, low * 10 - 1, x - 1 - p, f)) { m = low * 10 - 1; x--; break; }
+    } else if (kn_reads_back(negative, m - 1, x - p, f)) {
+      m--;
+      break;
+    }
   }
 
-  /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the
-   * locale's decimal point is. */
-  char digits[16];
-  int count = 0, negative = 0;
-  const char *s = e;
-  if (*s == '-') { negative = 1; s++; }
-  for (; *s && *s != 'e' && *s != 'E'; s++) {
-    if (*s >= '0' && *s <= '9' && count < (int)sizeof(digits) - 1) digits[count++] = *s;
-  }
-  const int x = *s ? atoi(s + 1) : 0;
+  char digits[24];   /* room for any long long; m has at most 9 digits */
+  int count = snprintf(digits, sizeof(digits), "%lld", m);
   while (count > 1 && digits[count - 1] == '0') count--;
   digits[count] = '\0';
 
