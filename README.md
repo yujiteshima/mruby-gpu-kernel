@@ -138,7 +138,9 @@ a.map { |x| iterate(x, 20) { |g, i| (g + x / g) * 0.5 } }   # loop: a real GLSL 
   an Integer when the block is traced -- a loop bound that depends on the data is not
   expressible. Loops nest. The block is run with `yield`, so its `self` is that of the
   code it is written in: inside a kernel's block, the block's own context, with `sin`,
-  `where` and the rest.
+  `where` and the rest. A proc made outside the kernel and passed with `&` keeps the
+  `self` it was made with, where `sin` and the rest are not found (`NoMethodError`);
+  one made of operators alone works anywhere.
 - A Ruby loop with a count known at trace time -- `3.times { y = y * 2 }` -- needs no
   special support: it is simply unrolled into the expression.
 
