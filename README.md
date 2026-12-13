@@ -863,14 +863,15 @@ both gems unless `build_config.rb` already lists them.
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 363/363 tests pass,
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 378/378 tests pass,
   with and without `GPU_CORE_GC_STRESS=1`, and `test/aot/run.sh` (17/17) and
   `test/aot/damaged.sh` (6/6) with a table.
-- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, gcc 13.3, with tables made
-  on the Mac (the Pi's own Ruby is 3.2 and has no Prism): 363/363 tests pass, with and
-  without `GPU_CORE_GC_STRESS=1`, and with a table; `test/aot/run.sh` (17/17) and
-  `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL compiler in reach, and writes
-  the same files as with the run-time compile. The core alone builds with `-Wall -Werror`.
+- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, gcc 13.3, this gem at
+  7962b2f, with tables made on the Mac (the Pi's own Ruby is 3.2 and has no Prism):
+  378/378 tests pass, with and without `GPU_CORE_GC_STRESS=1`, and with a table;
+  `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL
+  compiler in reach, and writes the same files as with the run-time compile. The core
+  alone builds with `-Wall -Werror`, and `test/core/plan_once.c` passes.
 - **The Spinel form** — Spinel 4aba5e8. On macOS, `spin test` passes the eight programs of
   [test/spinel](test/spinel/README.md) and the application with a table, with and without
   `GPU_CORE_GC_STRESS=1`, and AddressSanitizer reports nothing in them. On the Raspberry
