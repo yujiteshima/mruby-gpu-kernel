@@ -1,0 +1,6 @@
+[package]
+name = "gpu_kernel_test"
+version = "0.2.0"
+
+[dependencies]
+gpu_kernel = { path = "../.." }
