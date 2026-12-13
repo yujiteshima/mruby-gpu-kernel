@@ -79,6 +79,16 @@ jobs:
           # The test script prints a summary but exits 0 either way, so check its last line.
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test.log"
 
+      - name: Test with a GC before every creation of a buffer
+        # The runtime's stress switch (its README, "Memory and the GC"): an
+        # array the binding or the core still uses, and that nothing reaches,
+        # is freed at once, and the test fails every time instead of once in
+        # many runs.
+        shell: bash
+        run: |
+          GPU_CORE_GC_STRESS=1 "$RUNNER_TEMP/mruby/build/host/bin/mruby" test/kernel_test.rb | tee "$RUNNER_TEMP/test-stress.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-stress.log"
+
       - name: Build again, with the kernels of the test programs compiled now
         # The same build, with a table: Prism finds the program's blocks, the
         # mruby that was just built traces them, and glslangValidator compiles
@@ -173,3 +183,66 @@ jobs:
             echo "a device with MRB_USE_FLOAT32 was not refused"; exit 1
           fi
           grep 'do not hold numbers alike' "$RUNNER_TEMP/float32.log"
+
+  # The core is plain C (src/core/, gpu_kernel_core.h): it builds with no
+  # mruby header and no Spinel header (docs/spinel.md in mruby-gpu-runtime).
+  # This job compiles each of its files with -Wall -Werror and no mruby
+  # include path, with gcc and with clang, so a core file that includes
+  # mruby.h fails here. The include path is src/core/ alone, which holds a
+  # copy of the runtime's gpu_core.h (header-copies.yml compares it with the
+  # runtime's). Then it links the objects with the runtime's core, from its
+  # main branch, and an empty main(): the core needs nothing from the
+  # binding, and a program without a table of kernels links with the core's
+  # weak default.
+  core:
+    name: Build the core alone (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the compilers and the Vulkan headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libvulkan-dev
+          "$CC" --version | head -1
+
+      - name: Compile each file
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/core"
+          files=(src/core/*.c)
+          failed=0
+          for file in "${files[@]}"; do
+            object="$RUNNER_TEMP/core/$(basename "$file" .c).o"
+            if "$CC" -std=gnu99 -O2 -Wall -Werror -Isrc/core -c "$file" -o "$object"; then
+              echo "compiled: $file"
+            else
+              echo "::error file=$file::$file does not build alone with $CC -Wall -Werror"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "The core alone, $CC: ${#files[@]} files, $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
+      - name: Link the objects with the runtime's core and an empty main()
+        shell: bash
+        run: |
+          git clone --quiet --depth 1 --branch main \
+            https://github.com/yujiteshima/mruby-gpu-runtime.git "$RUNNER_TEMP/runtime"
+          echo "mruby-gpu-runtime main: $(git -C "$RUNNER_TEMP/runtime" log -1 --format='%h %s')"
+          mkdir -p "$RUNNER_TEMP/runtime-core"
+          for file in "$RUNNER_TEMP"/runtime/src/core/*.c; do
+            "$CC" -std=gnu99 -O2 -I"$RUNNER_TEMP/runtime/src/core" -c "$file" \
+              -o "$RUNNER_TEMP/runtime-core/$(basename "$file" .c).o"
+          done
+          echo 'int main(void) { return 0; }' > "$RUNNER_TEMP/core-main.c"
+          "$CC" "$RUNNER_TEMP/core-main.c" "$RUNNER_TEMP"/core/*.o "$RUNNER_TEMP"/runtime-core/*.o \
+            -lvulkan -lm -o "$RUNNER_TEMP/core-alone"
+          echo "linked: the core with the runtime's core and -lvulkan"

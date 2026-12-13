@@ -996,6 +996,32 @@ assert_true("it says that glslang made it", late.precompiled? == false &&
             [late.precompiled?, GPU::Kernel.aot_misses, GPU::Kernel.aot_hits].inspect)
 GPU::Kernel.aot_mode = aot_mode
 
+# ---- float literals ----
+# The core prints a Float into the GLSL (gpu_kn_float_literal), so the text,
+# which keys the kernel cache and the table, is the same in both forms of the
+# gem: the float32 nearest to the Float, whole when the Float is whole, and
+# otherwise the shortest decimal that reads back as that float32.
+[
+  [0.01, "0.01"], [1.0, "1.0"], [0.0, "0.0"], [-0.0, "-0.0"], [2.5, "2.5"], [255.0, "255.0"],
+  [0.1, "0.1"], [0.0001, "0.0001"], [1.0e-5, "1.0e-05"], [-1.5e-7, "-1.5e-07"],
+  [16777217.0, "16777217.0"], [1099511627776.0, "1099511627776.0"], [1.0e15, "1.0e+15"],
+  [100.0 / 3, "33.333332"], [1.0 / 3, "0.33333334"], [1.0 / 255, "0.003921569"],
+  [3.5e38, "uintBitsToFloat(0x7F800000u)"], [-1.0 / 0, "uintBitsToFloat(0xFF800000u)"],
+  [0.0 / 0, "uintBitsToFloat(0x7FC00000u)"], [1.0e-46, "0.0"], [2, "2.0"]
+].each do |value, text|
+  assert_true("the literal of #{value.inspect} is #{text}", GPU::Kernel.float_literal(value) == text,
+              GPU::Kernel.float_literal(value).inspect)
+end
+assert_true("a block's GLSL has the core's literal (100.0 / 3 -> 33.333332)",
+            GPU.kernel_source { |x| x + 100.0 / 3 }.include?("b[idx] = (x + 33.333332);"),
+            GPU.kernel_source { |x| x + 100.0 / 3 })
+assert_true("and so has the traced tree",
+            GPU::KernelContext.new.instance_exec(GPU::Expr.new(:var, ["x"])) { |x| x * (1.0 / 3) }
+              .inspect == "(* x 0.33333334)")
+assert_array("the kernel computes with that float32", GPU::SFloat,
+             GPU::SFloat[34.333332, 35.333332].to_a, GPU::SFloat[1, 2].map { |x| x + 100.0 / 3 })
+assert_raise("float_literal takes a number", TypeError) { GPU::Kernel.float_literal(nil) }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

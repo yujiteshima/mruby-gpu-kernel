@@ -83,14 +83,14 @@ module GPU
     end
 
     # GLSL reads a bare 2 as an int, which will not implicitly convert in every
-    # position, so every literal is emitted as a float.
+    # position, so every literal is emitted as a float. The core prints it
+    # (gpu_kn_float_literal): the float32 nearest to the Float, as the
+    # shortest decimal that reads back as it ("0.01", "33.333332"), or whole
+    # ("2.0"). Not Float#to_s, which prints another text in each form of the
+    # gem, while the text is the key of the kernel cache and of the table.
     # Infinity and NaN have no literal in GLSL: they are given by their bits.
     def self.literal(f)
-      return "uintBitsToFloat(0x7FC00000u)" if f.nan?
-      return "uintBitsToFloat(0x7F800000u)" if f == Float::INFINITY
-      return "uintBitsToFloat(0xFF800000u)" if f == -Float::INFINITY
-      s = f.to_s
-      (s.include?(".") || s.include?("e")) ? s : "#{s}.0"
+      GPU::Kernel.float_literal(f)
     end
 
     [:+, :-, :*, :/].each do |operator|
@@ -585,8 +585,13 @@ module GPU
     # rounds of acc = block(acc, i). A real GLSL `for` loop; `count` must be
     # an Integer at trace time, `i` is the round as a float (0, 1, ...).
     # Nests freely. This is the loop: Ruby's `while` cannot be traced.
-    def iterate(init, count, &block)
-      raise ArgumentError, "iterate requires a block" unless block
+    #
+    # The block is run with `yield`, so its `self` is the block's own: the
+    # kernel's context, which runs the block that holds it. (instance_exec
+    # here would make the inner block of a nested loop one that Spinel
+    # cannot compile when it reads the outer block's parameters.)
+    def iterate(init, count)
+      raise ArgumentError, "iterate requires a block" unless block_given?
       unless count.is_a?(Integer)
         raise TypeError,
               "iterate needs an Integer count known when the block is traced, " \
@@ -595,7 +600,7 @@ module GPU
       raise ArgumentError, "iterate count must be >= 0, got #{count}" if count < 0
       acc = Expr.new(:acc, [])
       idx = Expr.new(:idx, [])
-      body = Expr.numeric(instance_exec(acc, idx, &block), "iterate body")
+      body = Expr.numeric(yield(acc, idx), "iterate body")
       Expr.new(:loop, [Expr.numeric(init, "iterate init"), count, acc, idx, body])
     end
   end

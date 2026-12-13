@@ -1,8 +1,9 @@
 # The table of kernels, as part of the mruby build. mrbgem.rake loads this.
 #
-# The gem is always built with exactly one table (include/gpu_kernel_aot.h):
+# The gem is always built with exactly one table (src/core/gpu_kernel_aot.h):
 #
-#   the empty one       table/gpu_kernel_aot_empty.c; nothing was asked for
+#   the empty one       src/core/gpu_kernel_aot_default.c, the core's weak
+#                       default; nothing was asked for
 #   one made here       GPU_KERNEL_PRECOMPILE names the programs, or the
 #                       build_config.rb says `precompile 'program.rb'`
 #   one made elsewhere  GPU_KERNEL_TABLE names the C file, or the
@@ -32,9 +33,10 @@ module GPUKernelAOTBuild
 
   def setup(spec)
     dir = "#{spec.build_dir}/aot"
-    state = { spec: spec, dir: dir, empty: "#{spec.dir}/table/gpu_kernel_aot_empty.c" }
+    core = "#{spec.dir}/src/core"
+    state = { spec: spec, dir: dir, empty: "#{core}/gpu_kernel_aot_default.c" }
     state[:source] = state[:empty]
-    header = "#{spec.dir}/include/gpu_kernel_aot.h"
+    header = "#{core}/gpu_kernel_aot.h"
 
     # The table's object, whichever table it is. It is made again when another
     # table is chosen, although that table's file may be the older one: the
@@ -43,7 +45,7 @@ module GPUKernelAOTBuild
     object = spec.objfile("#{dir}/table")
     state[:object] = object
     Rake::FileTask.define_task object => [state[:empty], header, choice] do |t|
-      spec.cc.run t.name, state[:source], [], ["#{spec.dir}/include"]
+      spec.cc.run t.name, state[:source], [], [core]
     end
     Rake::FileTask.define_task choice => "gpu_kernel_aot_choice:#{spec.build.name}"
     Rake::Task.define_task "gpu_kernel_aot_choice:#{spec.build.name}" do |t|
@@ -58,7 +60,7 @@ module GPUKernelAOTBuild
     # The empty table again, under a name of its own, for the tracer.
     state[:empty_object] = spec.objfile("#{dir}/table_empty")
     Rake::FileTask.define_task state[:empty_object] => [state[:empty], header] do |t|
-      spec.cc.run t.name, state[:empty], [], ["#{spec.dir}/include"]
+      spec.cc.run t.name, state[:empty], [], [core]
     end
 
     spec.define_singleton_method(:precompile) do |*programs|
@@ -124,7 +126,8 @@ module GPUKernelAOTBuild
       File.write(settings, text)
     end
     inputs = programs + Dir["#{spec.dir}/tools/aot/*"] + Dir["#{spec.dir}/mrblib/*.rb"] +
-             Dir["#{spec.dir}/src/*.{c,h}"] + [MRUBY_CONFIG, settings]
+             Dir["#{spec.dir}/src/*.{c,h}"] + Dir["#{spec.dir}/src/core/*.{c,h}"] +
+             [MRUBY_CONFIG, settings]
     Rake::FileTask.define_task source => inputs do |t|
       tracer = GPUKernelAOTBuild.tracer(state)
       FileUtils.mkdir_p File.dirname(t.name)
@@ -168,8 +171,9 @@ module GPUKernelAOTBuild
              'mruby-gpu-kernel, to trace the kernels: add the gem and mruby-bin-mruby to the ' \
              'host build, or name one with GPU_KERNEL_TRACER'
       end
-      # The table is keyed by text that holds the block's numbers as mruby
-      # prints them, and these settings change how a number is held.
+      # The table is keyed by text that holds the block's numbers, and these
+      # settings change how a number is held, and so which number the text
+      # holds (a Float held in 32 bits is another Float).
       theirs = number_settings(host)
       ours = number_settings(build)
       unless theirs == ours

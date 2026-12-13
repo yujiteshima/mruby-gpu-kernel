@@ -16,8 +16,23 @@ MRuby::Gem::Specification.new('mruby-gpu-kernel') do |spec|
   # has only "main".
   spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
 
+  # The core: plain C in src/core/ (gpu_kernel_core.h), with no mruby header
+  # (mruby-gpu-runtime's docs/spinel.md), on the runtime's core. The binding
+  # for mruby is src/gpu_kernel.c. mruby compiles only src/*.c by itself, so
+  # the core's files are added here, all but the table's weak default, which
+  # tools/aot/mrbgem.rb compiles as the table when no other is asked for: the
+  # gem has exactly one table object. src/core/ also holds a copy of the
+  # runtime's gpu_core.h, which the core includes from beside it; the runtime
+  # exports its own src/core/ too, and .github/workflows/header-copies.yml
+  # checks that the two are the same.
+  spec.cc.include_paths << File.join(dir, 'src/core')
+  core = Dir.glob(File.join(dir, 'src/core/*.c')) - [File.join(dir, 'src/core/gpu_kernel_aot_default.c')]
+  spec.objs += core.map do |f|
+    objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
+  end
+
   # The table of kernels that were compiled when the program was built
-  # (include/gpu_kernel_aot.h). It is empty unless GPU_KERNEL_PRECOMPILE names
+  # (src/core/gpu_kernel_aot.h). It is empty unless GPU_KERNEL_PRECOMPILE names
   # programs, GPU_KERNEL_TABLE names a table, or the build_config.rb says
   #
   #   conf.gem '...mruby-gpu-kernel' do |g|

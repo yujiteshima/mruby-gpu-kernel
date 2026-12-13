@@ -1,9 +1,9 @@
 /* gpu_kernel_aot.c -- looking a kernel up in the table of kernels that were
- * compiled when the program was built. See include/gpu_kernel_aot.h.
+ * compiled when the program was built. See gpu_kernel_aot.h.
  *
- * Plain C: no mruby header. The binding for mruby is src/gpu_kernel.c.
+ * Part of the core: plain C, no mruby header. gpu_kernel_core.c calls it.
  */
-#include <gpu_kernel_aot.h>
+#include "gpu_kernel_aot.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

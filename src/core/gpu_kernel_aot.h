@@ -6,9 +6,10 @@
  * instead, and writes the result as a table in C. A program that is linked
  * with the table needs no glslang on the device.
  *
- * This header and src/gpu_kernel_aot.c are plain C: no mruby header, no
- * Vulkan header. They are the same for the mruby gem and for a program that
- * links the table by other means (a Spinel binary).
+ * This header and gpu_kernel_aot.c are part of the core (gpu_kernel_core.h):
+ * plain C, no mruby header, no Vulkan header. They are the same for the
+ * mruby gem and for a program that links the table by other means (a Spinel
+ * application, a program in plain C).
  *
  * ---- The table ----
  *
@@ -17,8 +18,9 @@
  *     const gpu_kernel_aot_entry gpu_kernel_aot_table[];
  *     const size_t gpu_kernel_aot_table_size;
  *
- * A program has exactly one definition of the two. It is one of
- *   - table/gpu_kernel_aot_empty.c, the table with no kernel in it
+ * A program has one definition of the two that wins. It is one of
+ *   - gpu_kernel_aot_default.c, the table with no kernel in it, whose
+ *     definitions are weak: any other table wins over it
  *   - a file written by tools/aot/gpu-kernel-aot
  *
  * The key of a record is the GLSL source, whole and byte for byte. So SPIR-V

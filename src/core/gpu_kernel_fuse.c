@@ -1,7 +1,7 @@
 /* gpu_kernel_fuse.c -- the signature of a GPU.fuse call. See
- * gpu_kernel_fuse.h, and "GPU.fuse" in gpu_kernel.c for the rule.
+ * gpu_kernel_fuse.h for the rule.
  *
- * Plain C: no mruby header.
+ * Part of the core: plain C, no mruby header.
  */
 #include "gpu_kernel_fuse.h"
 #include <limits.h>

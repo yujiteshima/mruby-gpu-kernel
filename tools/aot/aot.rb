@@ -14,13 +14,14 @@
 #   3. trace    An mruby that has this gem traces the blocks and prints the
 #               GLSL: the tool writes a Ruby script and runs it. The mruby is
 #               the one of the same build, so the text is what the program
-#               will print on the device. (CRuby prints some Floats
-#               differently: 100.0 / 3 is 33.333333333333336 there and
-#               33.3333333333333 in mruby, and the table is keyed by text.)
+#               will print on the device: the table is keyed by text. (A
+#               Float in the text is the gem's core's literal, not
+#               Float#to_s, which CRuby and mruby print differently:
+#               100.0 / 3 is 33.333332 in the GLSL of both.)
 #               The signature of a GPU.fuse call is worked out by that mruby
 #               too, with the gem's own C (GPU::Fused#signature_for).
 #   4. compile  glslangValidator turns each GLSL into SPIR-V.
-#   5. emit     The table is written as C: include/gpu_kernel_aot.h.
+#   5. emit     The table is written as C: src/core/gpu_kernel_aot.h.
 #
 # Only blocks that are plain arithmetic are traced, because tracing runs the
 # block: operators, numbers, the kernel's own functions (sin, where, iterate,
@@ -950,12 +951,12 @@ module GPUKernelAOT
     end.join("\n")
   end
 
-  # The table, as C: include/gpu_kernel_aot.h describes it.
+  # The table, as C: src/core/gpu_kernel_aot.h describes it.
   def self.emit_c(kernels, programs)
     list = records(kernels)
     out = +"/* The kernels of #{programs.map { |p| File.basename(p) }.join(', ')}, compiled when the\n"
     out << " * program was built. Written by tools/aot/gpu-kernel-aot of mruby-gpu-kernel:\n"
-    out << " * do not edit. include/gpu_kernel_aot.h describes the table. */\n"
+    out << " * do not edit. src/core/gpu_kernel_aot.h describes the table. */\n"
     out << "#include <gpu_kernel_aot.h>\n\n"
     out << "#if GPU_KERNEL_AOT_TABLE_VERSION != 1\n"
     out << "#error \"this table was written for version 1 of gpu_kernel_aot.h: make it again\"\n"

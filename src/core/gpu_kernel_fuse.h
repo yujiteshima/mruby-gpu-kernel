@@ -1,10 +1,41 @@
 /* gpu_kernel_fuse.h -- the signature of a GPU.fuse call, and its push
- * constants. The rule is described in src/gpu_kernel.c, at "GPU.fuse".
+ * constants.
  *
- * Plain C: no mruby header. GPU::Fused#call and #signature (src/gpu_kernel.c)
- * describe their arguments and call this; so does GPU::Fused#signature_for,
- * for the build step, which knows shapes and has no arrays. There is no
- * second copy of the rule.
+ * Part of the core: plain C, no mruby header. The core's list of arguments
+ * (gpu_kn_args_add_array() ... in gpu_kernel_core.h) describes them, and
+ * gpu_kn_fuse_plan() calls this, for GPU::Fused#call and #signature in both
+ * forms, and for GPU::Fused#signature_for, for the build step, which knows
+ * shapes and has no arrays. There is no second copy of the rule.
+ *
+ * ---- The rule ----
+ *
+ * A kernel is specialised on the *signature* of a call, not on its shapes:
+ *
+ *     "<rank>:<one letter for each argument>"
+ *
+ *   s  a number; its value is a push constant
+ *   e  an array with as many elements as the result: read as in[idx]
+ *   b  an array that is broadcast: read as in[c0 * st0 + c1 * st1 + ...],
+ *      where the stride of a broadcast dimension is 0
+ *
+ * When some argument is not float32, a third part gives each argument's
+ * dtype: f, b, w or i for float32, uint8, uint16 and int32 ("0:es:bi"). A
+ * number is `i`, an int in the shader, when it is an Integer, and `f`, a
+ * float, when it is a Float.
+ *
+ * <rank> is the result's number of dimensions when some argument is `b` or
+ * the block reads index(d), and 0 otherwise, because only they need the
+ * coordinates. So "0:ee" serves any two arrays of one shape, and "2:bb"
+ * serves [N, 1] with [1, M] for every N and M. Push constants, in this
+ * order, one 32-bit word each:
+ *
+ *     n                      elements of the result
+ *     d1 .. d(rank-1)        the result's extents, without the outermost
+ *     st<i>_0 .. _(rank-1)   for each `b` argument i, its stride in each
+ *                            dimension of the result
+ *     s<i>                   for each `s` argument i, the float
+ *
+ * GPU::Fused.source_for (mrblib/gpu_kernel.rb) declares the same block.
  */
 #ifndef GPU_KERNEL_FUSE_H
 #define GPU_KERNEL_FUSE_H

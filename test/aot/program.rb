@@ -46,8 +46,8 @@ show "fuse candidates", scale.(a, gain).to_a
 show "fuse candidates from", scale.signatures
 
 # 100.0 / 3 is 33.3333333333333 in mruby and 33.333333333333336 in CRuby. The
-# table is keyed by the GLSL's text, so this kernel is found only when the
-# blocks were traced by mruby.
+# table is keyed by the GLSL's text, which has the gem's core's literal for
+# it, 33.333332, whichever prints the Float: the kernel is found.
 odd = GPU.fuse { |x| x + 100.0 / 3 }
 show "fuse float text", odd.(GPU::SFloat.new(4).seq.reshape(4)).to_a.map { |v| v.round(3) }
 

@@ -1,0 +1,281 @@
+/* gpu_kernel_core.h -- the core of mruby-gpu-kernel: kernels traced from
+ * Ruby blocks, compiled and dispatched on the runtime's core, in plain C.
+ *
+ * Both forms of the gem are built on it (the runtime's docs/spinel.md,
+ * section 6): the binding for mruby (src/gpu_kernel.c) and the binding for
+ * Spinel. The tracer and the code generator are Ruby (mrblib/gpu_kernel.rb),
+ * which both forms share; what is here is what happens to the GLSL they
+ * print, and to the arrays a kernel is called with. The core includes no
+ * mruby header and no Spinel header, and it never raises. It follows the
+ * conventions of the runtime's gpu_core.h:
+ *
+ *  - A function that makes something returns it, or NULL. A function that
+ *    does something else returns 0, or -1. The reason for a failure is in
+ *    the runtime's last-error record (gpu_core_last_error_kind(),
+ *    _message()), and the binding raises what it stands for. The messages
+ *    are the ones mruby-gpu-kernel has always raised.
+ *  - Arguments and results are integers, doubles, C strings, plain pointers
+ *    and handles, so that Spinel's ffi_func can call every function here.
+ *    A number that comes from Ruby and that the core checks is an int64_t,
+ *    so that it reaches the check whole.
+ *  - An array is a gpu_core_buffer of the runtime's core. A kernel is a
+ *    gpu_kernel handle, which the binding keeps in its GPU::Kernel object
+ *    and gives back with gpu_kn_release().
+ *  - A function that makes a buffer may start a collection (the runtime's
+ *    collect hook) before it returns. Whatever the caller passes in must
+ *    stay reachable until the call returns: an object that holds an array
+ *    or a kernel is kept in a local variable, in `self` or in an argument.
+ *  - Everything runs on one thread.
+ *
+ * What a binding does on its own: the classes, reading Ruby's arguments
+ * (an Integer from a Float, the class of an argument, the messages that
+ * name it), choosing the class of a result from its dtype, and calling the
+ * Ruby methods that run between two core calls (GPU::Kernel#variant,
+ * GPU::Fused#specialize).
+ *
+ * This file includes "gpu_core.h", a copy of the runtime's src/core/gpu_core.h
+ * kept next to it, because spin gives a package's C no path to another
+ * package's headers. CI fails when the copy differs from the runtime's, and
+ * gpu_kn_check_core() fails when the runtime it runs with has another API.
+ */
+#ifndef GPU_KERNEL_CORE_H
+#define GPU_KERNEL_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "gpu_core.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- API version ----
+ *
+ * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
+#define GPU_KN_API_VERSION_MAJOR 0
+#define GPU_KN_API_VERSION_MINOR 1
+#define GPU_KN_API_VERSION ((GPU_KN_API_VERSION_MAJOR << 16) | GPU_KN_API_VERSION_MINOR)
+
+long gpu_kn_api_version(void);
+
+/* Check that the runtime's core is the API version of the copy of gpu_core.h
+ * that this core was compiled with: the same major number, and while it is
+ * 0 the same minor number. 0, or -1 (GPU_CORE_RUNTIME) with a message that
+ * names both versions. Needs no device. A binding calls it once, when it
+ * loads. */
+long gpu_kn_check_core(void);
+
+/* ---- Kernels ---- */
+
+typedef struct gpu_kernel gpu_kernel;
+
+/* How a reduction combines its partials: GPU::Kernel::REDUCE's codes. */
+enum { GPU_KN_REDUCE_NONE = 0, GPU_KN_REDUCE_SUM, GPU_KN_REDUCE_MIN, GPU_KN_REDUCE_MAX };
+
+/* GLSL source of `glsl_size` bytes -> a kernel of GPU.kernel, map, map2,
+ * sum and dot: `inputs` arrays (1 or 2) and one result, the result array or
+ * the partials of a reduction (`reduce`, GPU_KN_REDUCE_ ...). `in_dtypes`
+ * holds the dtypes the GLSL reads its inputs as, the first in bits 0-1 and
+ * the second in bits 2-3; `out_dtype` is the dtype it writes; `shape` is not
+ * 0 when the block reads index(d), and the push constants then carry the
+ * shape.
+ *
+ * The SPIR-V comes from the table of kernels compiled when the program was
+ * built (gpu_kernel_aot.h) when the source is in it. Otherwise
+ * glslangValidator compiles it now, unless the table's mode is strict
+ * (gpu_kn_aot_mode). Starts the device.
+ *
+ * NULL on failure: GPU_CORE_ARGUMENT for codes that are wrong, the
+ * device's kind when it cannot start, GPU_CORE_COMPILE for GLSL that does
+ * not compile (gpu_kn_compile_message() then has the whole message), and
+ * the kind of the pipeline's failure otherwise. */
+gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, int64_t reduce,
+                           int64_t in_dtypes, int64_t out_dtype, int64_t shape);
+
+/* The same for a kernel of GPU.fuse: `arrays` arrays (1 to
+ * GPU_KN_FUSE_MAX_ARGS) and `words` 32-bit words of push constants (1 to
+ * GPU_KN_FUSE_MAX_WORDS), as GPU::Fused.layout_for says. */
+gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arrays,
+                                 int64_t words, int64_t out_dtype);
+
+/* The whole message of the last failure of gpu_kn_compile() or
+ * gpu_kn_compile_fused(), "" before there was one. The last-error record
+ * holds its first GPU_CORE_MESSAGE_SIZE - 1 bytes, and glslangValidator's
+ * output, which the message carries, can be longer: a binding raises
+ * GPU::CompileError with this text when the record's is cut. */
+const char *gpu_kn_compile_message(void);
+
+/* Give a kernel back. Never fails and never waits: the runtime keeps its
+ * pipeline until the dispatches that are only recorded have run. NULL is
+ * ignored. */
+void gpu_kn_release(gpu_kernel *k);
+
+/* What a kernel was compiled with. */
+long gpu_kn_inputs(const gpu_kernel *k);        /* arrays: 1 or 2, or any number for GPU.fuse */
+long gpu_kn_reduce(const gpu_kernel *k);        /* a GPU_KN_REDUCE_ code */
+long gpu_kn_fused(const gpu_kernel *k);         /* 1 for a kernel of GPU.fuse */
+long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input 0 or 1 (not for GPU.fuse) */
+long gpu_kn_out_dtype(const gpu_kernel *k);
+long gpu_kn_words(const gpu_kernel *k);         /* 32-bit words of push constants */
+long gpu_kn_precompiled(const gpu_kernel *k);   /* 1 when its SPIR-V came from the table */
+
+/* ---- GPU::Kernel#call ----
+ *
+ * One or two arrays, of one shape, which the kernel reads as the dtypes it
+ * was compiled for. A binding makes the calls in this order, and between
+ * the second and the last it asks GPU::Kernel#variant for a kernel of the
+ * arrays' dtypes when the second says so. `b` is NULL for a kernel of one
+ * input. */
+
+/* `argc` arrays for this kernel: GPU_CORE_TYPE for a kernel of GPU.fuse,
+ * GPU_CORE_ARGUMENT for another count than its inputs. 0 or -1. */
+long gpu_kn_check_call(const gpu_kernel *k, int64_t argc);
+
+/* GPU_CORE_SHAPE when two arrays have two shapes (GPU.fuse broadcasts;
+ * this does not). Then 0 when the kernel reads the arrays as their dtypes,
+ * and 1 when the binding needs a variant for them, of the dtypes
+ * gpu_core_buffer_dtype() gives. -1 on failure. */
+long gpu_kn_check_arrays(const gpu_kernel *k, const gpu_core_buffer *a, const gpu_core_buffer *b);
+
+/* The variant that GPU::Kernel#variant returned fits arrays that `inputs`
+ * arrays a and b: GPU_CORE_RUNTIME when it does not. 0 or -1. */
+long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_buffer *a,
+                          const gpu_core_buffer *b);
+
+/* Dispatch an element-wise kernel: a new array of a's shape and the
+ * kernel's dtype, which the caller owns, or NULL. GPU_CORE_SHAPE for an
+ * array that holds fewer bytes than the kernel reads. */
+gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b);
+
+/* Dispatch a reduction, and combine its float32 partials in double
+ * precision on the host into *out. 0.0 for the sum of no elements, and
+ * GPU_CORE_ARGUMENT for the min or max of none. Waits for the dispatch. The
+ * partials are a buffer of the core's, given back before this returns.
+ * 0 or -1. */
+long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, double *out);
+
+/* ---- GPU.fuse ----
+ *
+ * A GPU::Fused call takes any number of arrays and numbers, broadcast by
+ * NumPy's rules. Its arguments go into a list, one call each, because the
+ * FFI passes no list of pointers. The plan made from the list (the
+ * signature, the result's shape and the push constants) is the core's until
+ * the next plan. src/core/gpu_kernel_fuse.h describes the rule.
+ *
+ * A binding makes the calls in this order: the arity, the list, the plan,
+ * the device, and then, with the kernel for the plan's signature, the call.
+ * Ruby that runs in between (GPU::Fused#specialize) may make plans of its
+ * own, so after it the binding makes the list and the plan again. */
+
+#define GPU_KN_FUSE_MAX_ARGS 16
+#define GPU_KN_FUSE_MAX_DIMS 4   /* GPU_CORE_MAX_DIMS */
+#define GPU_KN_FUSE_MAX_WORDS (GPU_KN_FUSE_MAX_DIMS + GPU_KN_FUSE_MAX_ARGS * GPU_KN_FUSE_MAX_DIMS)
+
+/* A call with `argc` arguments of an expression whose block has `arity`
+ * parameters: GPU_CORE_ARGUMENT for an arity past GPU_KN_FUSE_MAX_ARGS, or
+ * another count. 0 or -1. */
+long gpu_kn_fuse_check_arity(int64_t arity, int64_t argc);
+
+/* Empty the list. */
+void gpu_kn_args_reset(void);
+
+/* Add an argument to the list: an array (its buffer is used by the
+ * dispatch, so it stays reachable until gpu_kn_fuse_call() returns), an
+ * Integer, a Float (as the float32 the shader gets), or for
+ * GPU::Fused#signature_for an array described by its dtype and its `ndim`
+ * extents d0, d1, ... (outermost first; an extent past `ndim` is ignored),
+ * which has no buffer and cannot be dispatched. GPU_CORE_ARGUMENT when the
+ * list holds GPU_KN_FUSE_MAX_ARGS, or for a description that is no array:
+ * the binding checks what it is given first, with messages that name it.
+ * 0 or -1. */
+long gpu_kn_args_add_array(gpu_core_buffer *buf);
+long gpu_kn_args_add_int(int64_t value);
+long gpu_kn_args_add_float(double value);
+long gpu_kn_args_add_shape(int64_t dtype, int64_t ndim, int64_t d0, int64_t d1, int64_t d2,
+                           int64_t d3);
+
+/* The plan of a call with the arguments in the list. `coords` is not 0 when
+ * the block reads index(d). GPU_CORE_ARGUMENT for numbers alone or a result
+ * of more than 2**32 - 1 elements, GPU_CORE_SHAPE for shapes that do not
+ * broadcast, GPU_CORE_RANGE for an Integer outside int32. Does not start
+ * the device. 0 or -1. */
+long gpu_kn_fuse_plan(long coords);
+
+/* The last plan's signature ("2:bb"), "" before there is one. */
+const char *gpu_kn_fuse_signature(void);
+
+/* Start the device, and check that it binds the last plan's arrays and the
+ * result in one shader, and holds its push constants: GPU_CORE_ARGUMENT
+ * when not. 0 or -1. */
+long gpu_kn_fuse_check_device(void);
+
+/* Dispatch `k`, the kernel of the last plan's signature: a new array of the
+ * broadcast shape and the kernel's dtype, which the caller owns, or NULL.
+ * GPU_CORE_RUNTIME for a kernel that does not fit the plan. The arrays of
+ * the list are the plan's, and the list is not changed. */
+gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k);
+
+/* ---- Float literals ----
+ *
+ * The literal for a Ruby Float in GLSL. Both forms print it here, so the
+ * text is the same in both, and so is the key of the kernel cache and of
+ * the table, while Float#to_s differs between them (mruby prints 100.0 / 3
+ * as 33.3333333333333, CRuby and Spinel as 33.333333333333336).
+ *
+ * The value is the float32 nearest to the Float, which is what a shader
+ * computes with:
+ *
+ *   - a whole number of less than 1e15 is printed whole, as mruby prints
+ *     it ("2.0", "255.0", "16777217.0"): the float32 nearest to it is the
+ *     float32 nearest to the Float;
+ *   - any other number is the shortest decimal that reads back as that
+ *     float32 ("0.01", "33.333332"), in the notation of Float#to_s: fixed
+ *     from 1e-4 to 1e15, and "1.0e-05" outside;
+ *   - NaN, and a Float whose float32 is infinite, have no literal in GLSL:
+ *     uintBitsToFloat(0x7FC00000u), (0x7F800000u) or (0xFF800000u).
+ *
+ * Writes at most GPU_KN_FLOAT_LITERAL_SIZE bytes into `out`, ending with a
+ * NUL, and returns the length. Never fails. */
+#define GPU_KN_FLOAT_LITERAL_SIZE 32
+
+long gpu_kn_float_literal(double value, char *out);
+
+/* The same, in a buffer of the core's that the next call overwrites, for a
+ * binding that reads a C string (Spinel's :str). */
+const char *gpu_kn_float_text(double value);
+
+/* ---- The table of kernels compiled when the program was built ----
+ *
+ * gpu_kernel_aot.h has the table and its rules. These are for a binding,
+ * which cannot read the table's variables. */
+
+/* How many kernels the table holds: 0 in a program built without one. */
+int64_t gpu_kn_aot_count(void);
+
+/* 1 when the table holds this GLSL, whatever the mode is, else 0. */
+long gpu_kn_aot_has(const char *glsl, size_t glsl_size);
+
+/* Kernels made from the table, and kernels that glslangValidator was asked
+ * for, since the program started. */
+int64_t gpu_kn_aot_hits(void);
+int64_t gpu_kn_aot_misses(void);
+
+/* The mode (GPU_KERNEL_AOT_AUTO ...), and its name: "auto", "warn",
+ * "strict" or "off". */
+long        gpu_kn_aot_mode(void);
+const char *gpu_kn_aot_mode_name(long mode);
+
+/* Set the mode by its name. 0, or -1 for a name that is no mode; the mode
+ * then stays, and nothing is recorded: the binding's message names the
+ * Ruby value it was given. */
+long gpu_kn_aot_set_mode(const char *name);
+
+/* The value of GPU_KERNEL_AOT when it is set and names no mode, for the
+ * warning a binding prints when it loads; NULL otherwise. */
+const char *gpu_kn_aot_bad_setting(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
