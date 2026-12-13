@@ -225,22 +225,27 @@ gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k);
 /* ---- Float literals ----
  *
  * The literal for a Ruby Float in GLSL. Both forms print it here, so the
- * text is the same in both, and so is the key of the kernel cache and of
- * the table, while Float#to_s differs between them (mruby prints 100.0 / 3
- * as 33.3333333333333, CRuby and Spinel as 33.333333333333336).
+ * text is the same in both, while Float#to_s differs between them (mruby
+ * prints 100.0 / 3 as 33.3333333333333, CRuby and Spinel as
+ * 33.333333333333336), and between versions of mruby (4.0.0 prints Math::E
+ * as 2.71828182845905, 3.4.0 as 2.71828182845904). The text is part of the
+ * GLSL, which the table and the cache of GPU.fuse's kernels are keyed by,
+ * and of Expr#key, which the cache of GPU.kernel's kernels is keyed by.
  *
- * The value is the float32 nearest to the Float, which is what a shader
- * computes with, and what an SFloat array stores for the Float (a value
- * halfway between two float32 values goes to the even one):
+ * The text depends only on the float32 nearest to the Float, which is what
+ * a shader computes with, and what an SFloat array stores for the Float (a
+ * value halfway between two float32 values goes to the even one). So one
+ * float32 has one text, and two Floats with the same float32 give the same
+ * GLSL and the same cached kernel:
  *
- *   - a whole number of less than 1e15 is printed whole, as mruby prints
- *     it ("2.0", "255.0", "16777217.0"): the float32 nearest to it is the
- *     float32 nearest to the Float;
- *   - any other number is the shortest decimal that reads back as that
- *     float32 both when it is read straight into a float32 and when it is
- *     read into a double that is then rounded, as glslang reads it
- *     ("0.01", "33.333332"), in the notation of Float#to_s: fixed from 1e-4
- *     to 1e15, and "1.0e-05" outside;
+ *   - a float32 that is a whole number below 1e15 is printed whole, all its
+ *     digits, as mruby prints such a Float ("2.0", "255.0", "4294967296.0",
+ *     and "16777216.0" for 16777217.0, whose float32 it is);
+ *   - any other float32 is the shortest decimal that reads back as it both
+ *     when it is read straight into a float32 and when it is read into a
+ *     double that is then rounded, as glslang reads it ("0.01", "33.333332"),
+ *     in the notation of Float#to_s: fixed from 1e-4 to 1e15, and "1.0e-05"
+ *     outside;
  *   - NaN, and a Float whose float32 is infinite, have no literal in GLSL:
  *     uintBitsToFloat(0x7FC00000u), (0x7F800000u) or (0xFF800000u).
  *

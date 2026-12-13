@@ -218,17 +218,21 @@ a float. These are the rules of `GPU::UInt8.cast`, inside the same dispatch.
 
 **Floats in the shader.** A Float in a block is a float literal in the GLSL, and the
 shader computes with the float32 nearest to it. The literal is that float32, printed by
-the gem's core: whole when the Float is whole (`2.0`, `255.0`), and otherwise the
-shortest decimal that reads back as the same float32 (`0.01`, `33.333332` for
-`100.0 / 3`, `1.0e-05`), in the notation of `Float#to_s`. It reads back so both
-straight into a float32 and through a double, as glslang reads it, and it is the
-float32 that `GPU::SFloat[f]` stores. It is not `Float#to_s`'s own
-text, which is not the same in every form of this gem (mruby prints `100.0 / 3` as
-`33.3333333333333`, CRuby and Spinel as `33.333333333333336`), while the text is what
-kernels are cached by and what [the table](#the-table) is keyed by. Infinity and NaN
-have no literal, and are written by their bits (`uintBitsToFloat(0x7F800000u)`); so is
-a Float too large for a float32, which is infinite there. `GPU::Kernel.float_literal(f)`
-gives the text.
+the gem's core. A float32 that is a whole number below 1e15 is printed whole, with all
+its digits: `2.0`, `255.0`, and `16777216.0` for `16777217.0`, whose float32 it is. Any
+other float32 is the shortest decimal that reads back as it (`0.01`, `33.333332` for
+`100.0 / 3`, `1.0e-05`), in the notation of `Float#to_s`. It reads back both straight
+into a float32 and through a double, as glslang reads it, and it is the float32 that
+`GPU::SFloat[f]` stores. So one float32 has one text, and two Floats with the same
+float32 give the same GLSL and share one compiled kernel. The text is not `Float#to_s`'s
+own: that is not the same in every form of this gem (mruby prints `100.0 / 3` as
+`33.3333333333333`, CRuby and Spinel as `33.333333333333336`) or in every version of
+mruby (4.0.0 prints `Math::E` as `2.71828182845905`, 3.4.0 as `2.71828182845904`), and
+with `MRB_USE_FLOAT32` it has 7 digits, where a float32 can need 9. The text is in the
+GLSL, which [the table](#the-table) is keyed by, and in what `GPU.kernel`'s cache is
+keyed by. Infinity and NaN have no literal, and are written by their bits
+(`uintBitsToFloat(0x7F800000u)`); so is a Float too large for a float32, which is
+infinite there. `GPU::Kernel.float_literal(f)` gives the text.
 
 **In GLSL** an `SFloat` buffer is `float a[]` and an `Int32` buffer is `int a[]`. `UInt8`
 and `UInt16` are read from packed 32-bit words, as mruby-gpu-narray stores them, so no

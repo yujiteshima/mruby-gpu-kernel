@@ -1030,13 +1030,15 @@ GPU::Kernel.aot_mode = aot_mode
 
 # ---- float literals ----
 # The core prints a Float into the GLSL (gpu_kn_float_literal), so the text,
-# which keys the kernel cache and the table, is the same in both forms of the
-# gem: the float32 nearest to the Float, whole when the Float is whole, and
-# otherwise the shortest decimal that reads back as that float32.
+# which is in the GLSL and in what the kernel cache is keyed by, is the same
+# in both forms of the gem: the float32 nearest to the Float, with all its
+# digits when it is a whole number below 1e15, and otherwise as the shortest
+# decimal that reads back as it. The text depends on the float32 alone.
 [
   [0.01, "0.01"], [1.0, "1.0"], [0.0, "0.0"], [-0.0, "-0.0"], [2.5, "2.5"], [255.0, "255.0"],
   [0.1, "0.1"], [0.0001, "0.0001"], [1.0e-5, "1.0e-05"], [-1.5e-7, "-1.5e-07"],
-  [16777217.0, "16777217.0"], [1099511627776.0, "1099511627776.0"], [1.0e15, "1.0e+15"],
+  [16777217.0, "16777216.0"], [4294967295.0, "4294967296.0"], [123456789.123, "123456792.0"],
+  [1099511627776.0, "1099511627776.0"], [1.0e15, "999999986991104.0"], [1.0e16, "1.0e+16"],
   [100.0 / 3, "33.333332"], [1.0 / 3, "0.33333334"], [1.0 / 255, "0.003921569"],
   [3.5e38, "uintBitsToFloat(0x7F800000u)"], [-1.0 / 0, "uintBitsToFloat(0xFF800000u)"],
   [0.0 / 0, "uintBitsToFloat(0x7FC00000u)"], [1.0e-46, "0.0"], [2, "2.0"]
@@ -1044,6 +1046,22 @@ GPU::Kernel.aot_mode = aot_mode
   assert_true("the literal of #{value.inspect} is #{text}", GPU::Kernel.float_literal(value) == text,
               GPU::Kernel.float_literal(value).inspect)
 end
+# At a power of two the float32 values below are closer together than those
+# above, and the nearest decimal of a length can miss where the one on the
+# other side of the float32 reads back: the nearest of 8 digits to 2**87 is
+# 1.5474250e+26, which does not read back as it, and 1.5474251e+26 does.
+[[2.0**87, "1.5474251e+26"], [2.0**90, "1.2379401e+27"], [2.0**-96, "1.2621775e-29"]].each do |value, text|
+  [[value, text], [-value, "-" + text]].each do |v, t|
+    assert_true("the literal of #{v.inspect} is the shortest, #{t}", GPU::Kernel.float_literal(v) == t,
+                GPU::Kernel.float_literal(v).inspect)
+  end
+end
+assert_true("two Floats with one float32 have one text (16777217.0 and 16777216.0)",
+            GPU::Kernel.float_literal(16777217.0) == GPU::Kernel.float_literal(16777216.0),
+            [GPU::Kernel.float_literal(16777217.0), GPU::Kernel.float_literal(16777216.0)].inspect)
+assert_true("...and share one cached kernel (0.1 and 0.1000000001)",
+            GPU.kernel { |x| x * 0.1 }.equal?(GPU.kernel { |x| x * 0.1000000001 }),
+            "got two distinct kernel objects")
 assert_true("a block's GLSL has the core's literal (100.0 / 3 -> 33.333332)",
             GPU.kernel_source { |x| x + 100.0 / 3 }.include?("b[idx] = (x + 33.333332);"),
             GPU.kernel_source { |x| x + 100.0 / 3 })

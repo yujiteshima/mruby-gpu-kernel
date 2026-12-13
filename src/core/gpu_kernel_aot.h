@@ -27,8 +27,11 @@
  * is only ever used for the exact shader it was compiled from, and a table
  * that does not fit the program (an older version of the gem, another
  * program) finds nothing instead of running something wrong. The key is text
- * that contains the block's numbers as the interpreter prints them, so the
- * build step traces the blocks with the mruby of the same build.
+ * that contains the block's numbers: an Integer as its digits, and a Float
+ * as the core prints it (gpu_kn_float_literal), alike in every form of the
+ * gem and every version of mruby. What a number is still depends on how
+ * mruby holds it (MRB_USE_FLOAT32, MRB_INT32), so the build step traces the
+ * blocks with an mruby that is configured as the device's is.
  *
  * The records are in no particular order, and no GLSL appears twice.
  */

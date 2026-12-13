@@ -857,6 +857,20 @@ gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k) {
 
 /* ---- Float literals ---- */
 
+/* 1 when the decimal `m` * 10 ** `k`, negative when `negative` is not 0,
+ * reads back as f both ways a compiler may read it: straight into a
+ * float32, and into a double that is then rounded to a float32, as glslang
+ * does. The two differ for a decimal that lies very near the middle between
+ * two float32 values. The text has no decimal point, so the locale does not
+ * matter. */
+static int kn_reads_back(int negative, long long m, int k, float f) {
+  char text[48];   /* room for any long long and int: gcc cannot see that m and k are small */
+  snprintf(text, sizeof(text), "%s%llde%d", negative ? "-" : "", m, k);
+  const float back = strtof(text, NULL);
+  const float twice = (float)strtod(text, NULL);
+  return memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0;
+}
+
 long gpu_kn_float_literal(double value, char *out) {
   if (!out) return 0;
   if (isnan(value)) return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "uintBitsToFloat(0x7FC00000u)");
@@ -865,37 +879,65 @@ long gpu_kn_float_literal(double value, char *out) {
     return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE,
                     f > 0 ? "uintBitsToFloat(0x7F800000u)" : "uintBitsToFloat(0xFF800000u)");
   }
-  /* A whole number as mruby prints it: exact, so its float32 is the one
-   * nearest to the Float. -0.0 stays "-0.0". */
-  if (value == trunc(value) && fabs(value) < 1e15) {
-    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", value);
+  /* A float32 that is a whole number below 1e15 is printed whole, all its
+   * digits, as mruby prints such a Float: the text is exactly f. It is f's
+   * value, not the Float's: 16777217.0, whose float32 is 16777216, is
+   * "16777216.0", so that one float32 has one text. -0.0 stays "-0.0". */
+  const double whole = (double)f;
+  if (whole == trunc(whole) && fabs(whole) < 1e15) {
+    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", whole);
   }
 
-  /* The shortest decimal that reads back as f: one to nine digits. It must
-   * read back as f both ways a compiler may read it: straight into a
-   * float32, and into a double that is then rounded to a float32, as
-   * glslang does. The two differ for a decimal that lies very near the
-   * middle between two float32 values (0x15ae43fd, whose shortest decimal
-   * is 7.038531e-26, is one), and the shortest decimal can be one. Nine
-   * digits always read back as f both ways. */
-  char e[GPU_KN_FLOAT_LITERAL_SIZE];
-  for (int precision = 0; precision < 9; precision++) {
-    snprintf(e, sizeof(e), "%.*e", precision, (double)f);
-    const float back = strtof(e, NULL);
-    const float twice = (float)strtod(e, NULL);
-    if (memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0) break;
+  /* Any other float32 is the shortest decimal that reads back as it, both
+   * ways (kn_reads_back): one to nine digits. A decimal that strtof alone
+   * reads back can fail through a double (0x15ae43fd, whose shortest
+   * decimal is 7.038531e-26, is one); nine digits always read back both
+   * ways. Of each length, the nearest decimal is tried first, and then its
+   * other neighbour, on the other side of f. At a power of two the float32
+   * values below f are closer together than those above, so the decimals
+   * that read back as f reach further above it than below it, and the
+   * nearest one can miss where the other one reads back: 2**87 is
+   * 1.5474251e+26, and the nearest decimal of 8 digits, 1.5474250e+26,
+   * misses. The decimals that read back as f are an interval around it,
+   * so if the nearest misses, at most one neighbour can read back: both
+   * are tried, and which side of f the nearest is on needs no test. */
+  int negative = 0, x = 0;
+  long long m = 0;           /* the digits, p + 1 of them: m * 10 ** (x - p) */
+  long long low = 1;         /* 10 ** p, the least m of p + 1 digits */
+  for (int p = 0; p < 9; p++, low *= 10) {
+    char e[GPU_KN_FLOAT_LITERAL_SIZE];
+    snprintf(e, sizeof(e), "%.*e", p, (double)f);
+    /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the
+     * locale's decimal point is. */
+    const char *s = e;
+    negative = *s == '-';
+    if (negative) s++;
+    m = 0;
+    for (; *s && *s != 'e' && *s != 'E'; s++) {
+      if (*s >= '0' && *s <= '9') m = m * 10 + (*s - '0');
+    }
+    x = *s ? atoi(s + 1) : 0;
+    if (p == 8 || kn_reads_back(negative, m, x - p, f)) break;
+    /* The neighbour above: past 9.99...9 it is 1.00...0 of the next power
+     * of ten. */
+    if (m + 1 == low * 10) {
+      if (kn_reads_back(negative, low, x + 1 - p, f)) { m = low; x++; break; }
+    } else if (kn_reads_back(negative, m + 1, x - p, f)) {
+      m++;
+      break;
+    }
+    /* The neighbour below: under 1.00...0 it is 9.99...9 of the power of
+     * ten below. */
+    if (m == low) {
+      if (kn_reads_back(negative, low * 10 - 1, x - 1 - p, f)) { m = low * 10 - 1; x--; break; }
+    } else if (kn_reads_back(negative, m - 1, x - p, f)) {
+      m--;
+      break;
+    }
   }
 
-  /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the
-   * locale's decimal point is. */
-  char digits[16];
-  int count = 0, negative = 0;
-  const char *s = e;
-  if (*s == '-') { negative = 1; s++; }
-  for (; *s && *s != 'e' && *s != 'E'; s++) {
-    if (*s >= '0' && *s <= '9' && count < (int)sizeof(digits) - 1) digits[count++] = *s;
-  }
-  const int x = *s ? atoi(s + 1) : 0;
+  char digits[24];   /* room for any long long; m has at most 9 digits */
+  int count = snprintf(digits, sizeof(digits), "%lld", m);
   while (count > 1 && digits[count - 1] == '0') count--;
   digits[count] = '\0';
 
