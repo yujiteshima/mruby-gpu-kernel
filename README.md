@@ -218,7 +218,9 @@ a float. These are the rules of `GPU::UInt8.cast`, inside the same dispatch.
 shader computes with the float32 nearest to it. The literal is that float32, printed by
 the gem's core: whole when the Float is whole (`2.0`, `255.0`), and otherwise the
 shortest decimal that reads back as the same float32 (`0.01`, `33.333332` for
-`100.0 / 3`, `1.0e-05`), in the notation of `Float#to_s`. It is not `Float#to_s`'s own
+`100.0 / 3`, `1.0e-05`), in the notation of `Float#to_s`. It reads back so both
+straight into a float32 and through a double, as glslang reads it, and it is the
+float32 that `GPU::SFloat[f]` stores. It is not `Float#to_s`'s own
 text, which is not the same in every form of this gem (mruby prints `100.0 / 3` as
 `33.3333333333333`, CRuby and Spinel as `33.333333333333336`), while the text is what
 kernels are cached by and what [the table](#the-table) is keyed by. Infinity and NaN
@@ -779,8 +781,9 @@ both gems unless `build_config.rb` already lists them.
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 333/333 tests pass,
-  and `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6) with a table.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 363/363 tests pass,
+  with and without `GPU_CORE_GC_STRESS=1`, and `test/aot/run.sh` (17/17) and
+  `test/aot/damaged.sh` (6/6) with a table.
 - **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, with tables made on the Mac
   (the Pi's own Ruby is 3.2 and has no Prism): 333/333 tests pass, with and without a
   table; `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no

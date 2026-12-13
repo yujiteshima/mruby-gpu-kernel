@@ -858,12 +858,19 @@ long gpu_kn_float_literal(double value, char *out) {
     return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", value);
   }
 
-  /* The shortest decimal that reads back as f: one to nine digits. */
+  /* The shortest decimal that reads back as f: one to nine digits. It must
+   * read back as f both ways a compiler may read it: straight into a
+   * float32, and into a double that is then rounded to a float32, as
+   * glslang does. The two differ for a decimal that lies very near the
+   * middle between two float32 values (0x15ae43fd, whose shortest decimal
+   * is 7.038531e-26, is one), and the shortest decimal can be one. Nine
+   * digits always read back as f both ways. */
   char e[GPU_KN_FLOAT_LITERAL_SIZE];
   for (int precision = 0; precision < 9; precision++) {
     snprintf(e, sizeof(e), "%.*e", precision, (double)f);
     const float back = strtof(e, NULL);
-    if (memcmp(&back, &f, sizeof(f)) == 0) break;
+    const float twice = (float)strtod(e, NULL);
+    if (memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0) break;
   }
 
   /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the

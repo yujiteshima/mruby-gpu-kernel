@@ -223,14 +223,17 @@ gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k);
  * as 33.3333333333333, CRuby and Spinel as 33.333333333333336).
  *
  * The value is the float32 nearest to the Float, which is what a shader
- * computes with:
+ * computes with, and what an SFloat array stores for the Float (a value
+ * halfway between two float32 values goes to the even one):
  *
  *   - a whole number of less than 1e15 is printed whole, as mruby prints
  *     it ("2.0", "255.0", "16777217.0"): the float32 nearest to it is the
  *     float32 nearest to the Float;
  *   - any other number is the shortest decimal that reads back as that
- *     float32 ("0.01", "33.333332"), in the notation of Float#to_s: fixed
- *     from 1e-4 to 1e15, and "1.0e-05" outside;
+ *     float32 both when it is read straight into a float32 and when it is
+ *     read into a double that is then rounded, as glslang reads it
+ *     ("0.01", "33.333332"), in the notation of Float#to_s: fixed from 1e-4
+ *     to 1e15, and "1.0e-05" outside;
  *   - NaN, and a Float whose float32 is infinite, have no literal in GLSL:
  *     uintBitsToFloat(0x7FC00000u), (0x7F800000u) or (0xFF800000u).
  *
