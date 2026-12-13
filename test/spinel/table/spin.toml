@@ -1,0 +1,11 @@
+# A Spinel application with a table of kernels compiled when it was built
+# (README.md in test/spinel, "An application with a table"). The table is
+# C in native/, which make_table.sh writes; spin compiles it with
+# -I <this directory>, where gpu_kernel_aot.h is a copy of src/core's.
+[package]
+name = "gpu_kernel_table_test"
+version = "0.2.0"
+sources = ["native/*.c"]
+
+[dependencies]
+gpu_kernel = { path = "../../.." }

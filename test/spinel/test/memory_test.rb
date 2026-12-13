@@ -40,8 +40,9 @@ end
 expected = (0...40).map { |jj| 2 * (jj % 6 + 1) + 0.5 }
 puts "kernels compiled and dropped, results right: #{results == expected}"
 
-# The kernels that GPU.fuse made are kept by their GPU::Fused; dropping that
-# object drops them.
+# GPU::Fused objects made and dropped. Their kernel is compiled once: GPU.fuse
+# keeps the kernels it compiles by their source, and the 50 objects come to
+# the same GLSL.
 dropped = 0
 j = 0
 while j < 50

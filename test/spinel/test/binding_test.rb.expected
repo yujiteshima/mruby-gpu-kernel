@@ -1,0 +1,40 @@
+== the version of gpu_kernel_core.h
+true
+0
+== a kernel of a pipeline that the core made
+GPU::Kernel
+true
+1
+0
+0
+0
+[3, 5, 7]
+1
+14
+== a failure of the core, raised as the binding raises it
+true
+ArgumentError: a kernel takes 1 or 2 inputs, got 3
+true
+true
+true
+true
+== strings that the core gives back
+0.1
+3.0
+nil
+0
+0:es:bf
+== a kernel takes one pipeline, and a copy has none
+TypeError: GPU::Kernel already has a kernel
+TypeError: uninitialized GPU::Kernel (expected GPU::Kernel)
+TypeError: uninitialized GPU::Kernel (expected GPU::Kernel)
+TypeError: uninitialized GPU::Kernel (expected GPU::Kernel)
+true
+[9]
+== the finalizer of adopt gives the pipeline back
+pipelines while 40 kernels are held, beyond those before: 40
+the last of them: [41, 81]
+after they were dropped: 0
+after 40 were compiled, called and dropped one by one: 0
+after 20 GPU::Fused of 20 sources were called and dropped: 20
+arrays alive after the results of 40 calls were dropped, beyond those before: 0
