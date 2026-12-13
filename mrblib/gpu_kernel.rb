@@ -12,6 +12,11 @@
 # printed as GLSL, compiled to SPIR-V by glslangValidator, and run as a compute
 # shader -- see src/gpu_kernel.c for that half.
 #
+# The compile can be done when the program is built instead (tools/aot): the
+# GLSL is then looked up in a table that is linked into the program, and the
+# device needs no glslangValidator. That is src/gpu_kernel.c's business too;
+# nothing here changes, because the table's key is the GLSL this file prints.
+#
 # Consequences worth knowing:
 #   * The block runs on a KernelContext (instance_exec), which is what lets you
 #     write sin(x) rather than x.sin. Methods of the enclosing object are not
@@ -1165,9 +1170,15 @@ module GPU
     end
 
     def self.dot_kernel
+      @dot_kernel ||= GPU.kernel_for(dot_tree, 2, :sum, [0, 0])
+    end
+
+    # The expression of #dot, traced. The build step asks for it too, to
+    # compile #dot's kernels when the program is built (tools/aot).
+    def self.dot_tree
       # float() first: the product of two integers would wrap at 32 bits
       # before it is summed.
-      @dot_kernel ||= GPU.kernel(arity: 2, reduce: :sum) { |x, y| float(x) * float(y) }
+      GPU.trace_tree(2) { |x, y| float(x) * float(y) }
     end
   end
 end

@@ -362,6 +362,8 @@ their source, so two fused objects that come to the same GLSL compile once. Afte
 a call is the shape arithmetic in C, one lookup, and one recorded dispatch: about 25 µs
 on an Apple M6, where tracing a block is about 20 µs and compiling a shader is tens
 of milliseconds, because glslangValidator is a process. Keep the fused object, rather than calling `GPU.fuse` in a loop.
+The compile can be done when the program is built instead: see
+[Compiling kernels when the program is built](#compiling-kernels-when-the-program-is-built).
 
 A traced expression belongs to the block that traced it. `#expr` is for looking at:
 using it inside another block raises `ArgumentError`, because its variables are that
@@ -433,6 +435,9 @@ which is an `ArgumentError`.
 - A Vulkan 1.1+ loader and a compute-capable device.
 - **`glslangValidator` on `PATH` at run time** (override with `GLSLANG=`). The base gem
   needs it only at build time; this one shells out to it whenever a new block is traced.
+  A program whose kernels were
+  [compiled when it was built](#compiling-kernels-when-the-program-is-built) does not
+  need it on the device.
 
 The only link dependency is the Vulkan loader (`-lvulkan`).
 
@@ -463,14 +468,271 @@ cd /path/to/mruby && MRUBY_CONFIG=/path/to/mruby-gpu-kernel/build_config.referen
 To develop against a local checkout of mruby-gpu-narray or mruby-gpu-runtime instead of
 the published one, list it before this gem in `build_config.rb`.
 
+## Compiling kernels when the program is built
+
+A kernel is compiled by `glslangValidator` the first time it is used: a process, 40 ms on
+an Apple M6 and 150 ms on a Raspberry Pi 5 for each kernel, and a compiler that has to be
+installed on the device. The build can do that work instead. Name the programs when you
+build mruby:
+
+```sh
+cd /path/to/mruby
+GPU_KERNEL_PRECOMPILE=/path/to/app/main.rb MRUBY_CONFIG=/path/to/build_config.rb rake
+```
+
+or in `build_config.rb`:
+
+```ruby
+conf.gem '/path/to/mruby-gpu-kernel' do |g|
+  g.precompile '/path/to/app/main.rb', '/path/to/app/filters.rb'
+end
+```
+
+Several programs in `GPU_KERNEL_PRECOMPILE` are separated by `:`. The programs are not
+changed, and they still run with an mruby that was built without this. The build
+
+1. finds the places that make a kernel: `GPU.fuse { }`, `GPU.kernel { }`, `map { }`,
+   `map2 { }`, `sum { }` and `dot` (with [Prism](https://github.com/ruby/prism), in the
+   Ruby that runs `rake`);
+2. traces the blocks to GLSL, with the mruby that is being built;
+3. compiles the GLSL to SPIR-V, with `glslangValidator`;
+4. links the SPIR-V into mruby, as a table.
+
+At run time a kernel whose GLSL is in the table is made from the table's SPIR-V, and
+`glslangValidator` is not run. **A program whose kernels are all in the table needs no
+glslang on the device.** Example 1 of
+[mruby-gpu-examples](https://github.com/yujiteshima/mruby-gpu-examples) is such a program:
+
+| The first frame of `lowpass_loop.rb` (median, wall) | Compiled when it runs | Compiled when it is built |
+|---|---|---|
+| Apple M6, MoltenVK, mruby 4.0.0, 20 runs | 50.1 ms | 10.4 ms |
+| Raspberry Pi 5, V3D 7.1, mruby 4.0.0, 10 runs | 185.8 ms | 33.6 ms |
+
+Later frames take the same time either way: the kernel is kept after its first use.
+
+**What the build machine needs**: Ruby 3.3 or later (it has Prism; for an older Ruby,
+`gem install prism`, 0.19 or later), and `glslangValidator`. The device needs neither.
+
+### What the build prints
+
+```
+example1/lowpass.rb:13: GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+  line 14: low.(f.reshape(1, 256), f.reshape(256, 1))
+    f.reshape(1, 256): an array, dtype f, shape [1, 256]
+    f.reshape(256, 1): an array, dtype f, shape [256, 1]
+  compiled: 2:bb
+
+1 kernel(s) in the table, traced by .../mruby-tracer: 735 bytes of GLSL and 2756 bytes of SPIR-V
+```
+
+The report is also kept in the build directory, as
+`mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt`.
+
+A kernel depends on more than its block: a `GPU.fuse` kernel on the signature of the
+call, the others on the dtypes of the arrays. The build reads those in the source:
+
+| What is written | What the build knows |
+|---|---|
+| `GPU::SFloat.new(480, 640)`, `.zeros`, `.ones`, `.cast(...)`, `GPU::UInt8[...]`, `GPU.fftfreq(256)`, `a.cast_to(GPU::UInt8)` | the dtype, and the shape where the sizes are written as numbers |
+| `a.reshape(1, 256)` | the shape |
+| `0.5`, `3` | a Float, an Integer |
+| a local that is assigned once in its scope | what it was assigned |
+
+A method's parameter, a block's parameter and the result of a method are not known:
+the build never takes one for a local of the same name somewhere else.
+
+Where the source does not tell, the build compiles for every kind of call that the place
+could be, and says so:
+
+```
+app.rb:44: GPU.fuse { |x, g| x * g }
+  line 45: scale.(a, gain)
+    a: an array, dtype f, shape [4]
+    gain: a number or an array, the source does not tell
+    not known from the source: compiled for each kind of call it could be
+  compiled: 0:ee 1:eb 2:be 2:bb 0:es 0:es:fi
+```
+
+That is six kernels where the program uses one. Each costs about 2 to 3 KB in the
+binary, so it is worth writing the call so that the source tells (`gain = 0.5`, or
+`.reshape` with the sizes). An array whose dtype the source does not tell is taken as
+float32; `GPU_KERNEL_DTYPES=f,b` (letters as in a [signature](#gpufuse-whole-arrays-broadcast):
+`f`, `b`, `w`, `i`) compiles for others as well. A shape that is written is kept, and
+an array whose shape is not is given shapes that go with it, of as many dimensions or one
+more. Where no shape is written at all, up to two dimensions are tried.
+
+**Which blocks are compiled at build time.** Tracing runs the block, so the build only
+runs blocks that are plain arithmetic:
+
+- operators, numbers, and the kernel's own functions (`sin`, `where`, `iterate`, ...);
+- a local that is assigned exactly once in its scope, as a number written out
+  (`cutoff = 0.25`). Which variable a name means is as Ruby has it: a parameter named
+  `cutoff` is another variable, and is not followed;
+- a constant that the file assigns exactly once, at the top level and as a number, where
+  the block is outside every `class` and `module` (inside one, the name may mean another
+  constant);
+- a method that the file defines exactly once, at the top level, made of the same things.
+
+Any other block is left to the run-time compile, and the report says why:
+
+```
+app.rb:79: GPU.kernel { |x| x * third }
+  left to the run-time compile: it reads the local third, which is not a variable that the program writes exactly once, as a number
+```
+
+So is a call whose arguments are not written out: `GPU.kernel(**opts) { }`,
+`GPU.kernel(reduce: how) { }`.
+
+Each block is traced by itself, in a run of its own, with only the numbers and methods
+it reads put before it. A block that cannot be traced after all is reported in the same
+way, and does not stop the others.
+
+The build also cannot see a block that is passed on (`GPU.kernel(&blk)`), a kernel made
+through another name (`g = GPU; g.fuse { }`), and code in files that were not named.
+
+### Seeing what was not in the table
+
+A kernel that is not in the table is compiled when the program runs, as before. Where
+glslang is installed that is silent, so a program can pass on the development machine
+and fail on the device. `GPU_KERNEL_AOT` makes it visible:
+
+| `GPU_KERNEL_AOT=` | A kernel that is not in the table |
+|---|---|
+| (not set), `auto` | is compiled now |
+| `warn` | is compiled now, and a line on stderr says so |
+| `strict` | raises `GPU::CompileError`: nothing is compiled when the program runs |
+| `off` | — the table is not used at all; every kernel is compiled now |
+
+```
+$ GPU_KERNEL_AOT=warn mruby app.rb
+mruby-gpu-kernel: compiling a kernel now (GPU.kernel, 397 bytes of GLSL): it is not among the 21 compiled when the program was built
+
+$ GPU_KERNEL_AOT=strict mruby app.rb
+app.rb:79:in compile: this kernel (GPU.kernel, 397 bytes of GLSL) is not among the 21 compiled when the program was built, and GPU_KERNEL_AOT=strict does not compile it now (GPU::CompileError)
+```
+
+Run the program once with `GPU_KERNEL_AOT=strict` on the development machine: it then
+behaves as on a device without glslang, and the error names the line. Without glslang
+and without `strict`, the error is a `GPU::CompileError` that says the compiler could not
+be run.
+
+From Ruby:
+
+```ruby
+GPU::Kernel.precompiled            # how many kernels the table holds; 0 without a table
+GPU::Kernel.precompiled?(glsl)     # whether this GLSL is in it, e.g. fused.glsl(a, b)
+kernel.precompiled?                # whether this GPU::Kernel was made from the table
+GPU::Kernel.aot_hits               # kernels made from the table so far
+GPU::Kernel.aot_misses             # kernels that were not in it
+GPU::Kernel.aot_mode               # :auto, :warn, :strict or :off
+GPU::Kernel.aot_mode = :strict
+```
+
+### When the device builds its own mruby
+
+A Raspberry Pi can build mruby but may have no Ruby with Prism (Ubuntu 24.04 has Ruby
+3.2). Make the table on a machine that has, and give the device the file:
+
+```sh
+# on the development machine: the table is in the build directory
+ls build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_table_*.c
+
+# on the device
+GPU_KERNEL_TABLE=/path/to/gpu_kernel_aot_table.c MRUBY_CONFIG=/path/to/build_config.rb rake
+```
+
+(`g.kernel_table '/path/to/table.c'` in `build_config.rb` is the same.) The table can
+also be made without building mruby, by any mruby that has this gem:
+
+```sh
+ruby tools/aot/gpu-kernel-aot --mruby /path/to/bin/mruby --out kernels.c app/main.rb
+```
+
+The table holds the GLSL as mruby prints it, so it must be made with an mruby that
+prints numbers as the device's does. CRuby does not: `100.0 / 3` is `33.333333333333336`
+there and `33.3333333333333` in mruby. In a cross build (`MRuby::CrossBuild`) the host
+build's mruby traces the blocks, so the host build needs this gem and `mruby-bin-mruby`;
+`GPU_KERNEL_TRACER=/path/to/mruby` names another one. How mruby prints a number also
+depends on how it holds one: when the host build and the device's differ in
+`MRB_USE_FLOAT32`, `MRB_INT32` or the like, the build stops and asks for a tracer that is
+configured as the device's is.
+
+The table belongs to one version of this gem: when the gem changes the GLSL it prints,
+the table's kernels are no longer found, and they are compiled at run time again (or
+refused, under `strict`). A build with `GPU_KERNEL_PRECOMPILE` makes the table again
+whenever the programs, the gem, or one of `GPU_KERNEL_DTYPES`, `GLSLANG`,
+`GPU_KERNEL_TRACER` and `GPU_KERNEL_RUBY` change.
+
+### The table
+
+The table is plain C, described in [include/gpu_kernel_aot.h](include/gpu_kernel_aot.h).
+It is the same for the mruby gem and for any other program that links it.
+
+```c
+typedef struct gpu_kernel_aot_entry {
+  const char *glsl;       /* the key: the GLSL source, ending with a NUL */
+  size_t glsl_size;       /* its size in bytes, without the NUL */
+  const uint32_t *spirv;  /* the SPIR-V of that source, as 32-bit words in the
+                           * byte order of the machine the program runs on */
+  size_t spirv_size;      /* its size in bytes: 4 for each word */
+} gpu_kernel_aot_entry;
+
+extern const gpu_kernel_aot_entry gpu_kernel_aot_table[];
+extern const size_t gpu_kernel_aot_table_size;   /* the number of records */
+```
+
+- **The key is the GLSL source, whole and byte for byte.** SPIR-V is therefore only
+  ever used for the exact shader it was compiled from. A table that does not fit the
+  program finds nothing; it cannot run something wrong. The key costs its own size:
+  735 bytes for Example 1's kernel, next to 2,756 bytes of SPIR-V.
+- **The records** are in no particular order, and no GLSL appears twice. A lookup
+  compares sizes, then bytes: `gpu_kernel_aot_find(glsl, size, &spirv_size, &damaged)`
+  in [src/gpu_kernel_aot.c](src/gpu_kernel_aot.c), which includes no mruby header.
+- **SPIR-V that has not the form of SPIR-V is not used.** A record is checked when it is
+  found: the magic number, a whole header, and instructions whose lengths add up to the
+  size. A record that fails (a file that was cut off, or edited) counts as a kernel that
+  is not in the table, and a line on stderr says that the table is damaged. Without the
+  check a driver is handed the bytes, and may crash on them.
+- **A program has exactly one definition** of the two symbols: the file the build step
+  writes, or [table/gpu_kernel_aot_empty.c](table/gpu_kernel_aot_empty.c), the table
+  with nothing in it. `mrbgem.rake` compiles one of them into this gem. A program that
+  is not built by mruby's `rake` links `src/gpu_kernel_aot.c` and one table file.
+- What the table does not hold: how the kernel is called (its buffers, its push
+  constants, its dtypes). Those come from the Ruby side at run time, as they do for a
+  kernel that is compiled then.
+- `GPU_KERNEL_AOT_TABLE_VERSION` is 1. A table file states the version it was written
+  for and does not compile against another.
+
+The rule that gives a `GPU.fuse` call its signature is in one place,
+`gpu_kernel_fuse_plan_make` in [src/gpu_kernel_fuse.c](src/gpu_kernel_fuse.c), also plain
+C. `GPU::Fused#call` and `#signature` use it with the arrays of a call, and the build
+step uses it through `GPU::Fused#signature_for`, with the shapes it read in the source:
+
+```ruby
+low.signature_for(["f", [1, 256]], ["f", [256, 1]])   # => "2:bb", without arrays or a device
+```
+
+The test of all this is `test/aot/run.sh`, which needs an mruby built with
+`GPU_KERNEL_PRECOMPILE` naming `test/aot/program.rb` and `test/aot/scopes.rb` (their
+full paths, with a colon between):
+
+```sh
+test/aot/run.sh /path/to/mruby/build/host/bin/mruby    # ALL TESTS PASSED
+```
+
+`test/aot/damaged.sh` is the test of a damaged table; `test/aot/damage.rb` makes one
+from a table file, for `GPU_KERNEL_TABLE`.
+
 ## How it fits together
 
 ```
 mrblib/gpu_kernel.rb   Expr / Codegen / KernelContext / GPU.kernel / GPU.fuse / NArray#map, #map2, #sum, #dot
    │                   block -> expression tree -> GLSL (statements for loops, an expression for the rest)
    ▼
-src/gpu_kernel.c       GPU::Kernel: glslangValidator -> SPIR-V -> gpu_rt_pipeline -> gpu_rt_dispatch (2 or 3 buffers)
+src/gpu_kernel.c       GPU::Kernel: the table, or glslangValidator -> SPIR-V -> gpu_rt_pipeline -> gpu_rt_dispatch (2 or 3 buffers)
    │                   GPU::Fused#call: shapes -> broadcast -> signature -> push constants -> gpu_rt_dispatch
+   │                   (the binding for mruby; src/gpu_kernel_aot.c and src/gpu_kernel_fuse.c are plain C:
+   │                   the lookup in the table, and the signature rule)
    │
    ▼
 mruby-gpu-runtime      its C API, <gpu_runtime.h>:
@@ -489,8 +751,12 @@ kernels work on. The build fetches both gems unless `build_config.rb` already li
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 313/313 tests pass.
-- **Raspberry Pi 5** — not yet run.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 333/333 tests pass,
+  and `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6) with a table.
+- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, with tables made on the Mac
+  (the Pi's own Ruby is 3.2 and has no Prism): 333/333 tests pass, with and without a
+  table; `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no
+  GLSL compiler in reach, and writes the same files as with the run-time compile.
 
 ## License
 

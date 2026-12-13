@@ -1,0 +1,47 @@
+#!/usr/bin/env ruby
+# Compile the kernels of Ruby programs when they are built: write the table of
+# their SPIR-V as C. See tools/aot/aot.rb for what it does, and the README
+# ("Compiling kernels when the program is built") for how it is used; the
+# mruby build runs it when GPU_KERNEL_PRECOMPILE names the programs.
+
+require "optparse"
+begin
+  require_relative "aot"
+rescue LoadError => e
+  abort "gpu-kernel-aot: #{e.message}"
+end
+
+options = { dtypes: ["f"], max_rank: 2, max_requests: 200 }
+parser = OptionParser.new do |o|
+  o.banner = "usage: gpu-kernel-aot --mruby MRUBY [options] program.rb ..."
+  o.on("--mruby PATH", "an mruby that has mruby-gpu-kernel: it traces the blocks") { |v| options[:mruby] = v }
+  o.on("--out FILE", "where the table is written, as C (default: standard output)") { |v| options[:out] = v }
+  o.on("--report FILE", "where the report is written (default: standard error)") { |v| options[:report] = v }
+  o.on("--glslang PATH", "the GLSL compiler (default: GLSLANG, or glslangValidator)") { |v| options[:glslang] = v }
+  o.on("--dtypes LIST", "the dtypes of an array the source does not tell the dtype of,",
+       "as letters: f, b, w, i for float32, uint8, uint16, int32 (default: f)") do |v|
+    options[:dtypes] = v.split(",").map(&:strip)
+  end
+  o.on("--max-rank N", Integer, "the dimensions of an array the source does not tell the shape of",
+       "(default: 2)") { |v| options[:max_rank] = v }
+  o.on("--max-requests N", Integer, "leave a call to the run-time compile when it could be more",
+       "kinds of call than this (default: 200)") { |v| options[:max_requests] = v }
+end
+
+begin
+  programs = parser.parse(ARGV)
+  abort parser.help if programs.empty? || options[:mruby].nil?
+  bad = options[:dtypes].reject { |d| d.size == 1 && GPUKernelAOT::LETTERS.include?(d) }
+  abort "gpu-kernel-aot: --dtypes takes f, b, w and i, got #{bad.join(', ')}" unless bad.empty? && !options[:dtypes].empty?
+  abort "gpu-kernel-aot: --max-rank takes 1 to 4" unless (1..4).cover?(options[:max_rank])
+  missing = programs.reject { |p| File.file?(p) }
+  abort "gpu-kernel-aot: no such file: #{missing.join(', ')}" unless missing.empty?
+
+  table, report = GPUKernelAOT.build(programs, mruby: options[:mruby], glslang: options[:glslang],
+                                     dtypes: options[:dtypes], max_rank: options[:max_rank],
+                                     max_requests: options[:max_requests])
+  options[:out] ? File.write(options[:out], table) : $stdout.write(table)
+  options[:report] ? File.write(options[:report], report) : $stderr.write(report)
+rescue OptionParser::ParseError, GPUKernelAOT::Error => e
+  abort "gpu-kernel-aot: #{e.message}"
+end
