@@ -48,6 +48,32 @@ int main(void) {
   check("a new list is planned", gpu_kn_args_add_shape(GPU_CORE_DTYPE_FLOAT32, 1, 4, 0, 0, 0) == 0 &&
                                  gpu_kn_fuse_plan(0) == 0 && strcmp(gpu_kn_fuse_signature(), "0:e") == 0);
 
+  /* Raw GLSL kernel validation paths that need no device. */
+  check("raw compile with NULL source fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_raw(NULL, 0, 1, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw compile with 0 buffers fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_raw("", 0, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw compile with negative push constants fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_raw("", 0, 1, -4) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw compile with unaligned push constants fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_raw("", 0, 1, 6) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw args rejects NULL buffer",
+        gpu_kn_raw_args_add_buffer(NULL) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw check_call rejects NULL kernel",
+        gpu_kn_raw_check_call(NULL, 1) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("raw call rejects NULL kernel",
+        gpu_kn_raw_call(NULL, 1, 1, 1, NULL, 0) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("gpu_kn_raw(NULL) is 0 and push_constant_size(NULL) is 0",
+        gpu_kn_raw(NULL) == 0 && gpu_kn_push_constant_size(NULL) == 0);
+  gpu_kn_raw_args_reset();
+
   printf("%s\n", failures ? "SOME CHECKS FAILED" : "ALL CHECKS PASSED");
   return failures ? 1 : 0;
 }

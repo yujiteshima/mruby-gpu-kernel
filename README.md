@@ -106,6 +106,11 @@ f = GPU.fuse { |x, y| x * y + 1 }    # whole arrays and numbers, broadcast; see 
 f.call(a, b)                         # one dispatch -> a new GPU::SFloat of the broadcast shape
 f.call(a, 2.5)                       # a number in place of an array
 f.glsl(a, b)                         # the GLSL that call runs
+
+r = GPU::RawKernel.new(glsl, buffers: 2, push_constants: 4)   # hand-written GLSL; TRUSTED CODE ONLY
+r = GPU.raw_kernel(glsl, buffers: 2, push_constants: 4)       # same
+r.call(a, b, groups: 4, push: [a.size].pack("V"))             # returns nil; joins the deferred batch
+r.glsl; r.buffers; r.push_constants; r.precompiled?
 ```
 
 The NumPy and CuPy names for these are in [docs/numpy-mapping.md](docs/numpy-mapping.md).
@@ -432,6 +437,59 @@ one partial per 256-element workgroup, and the partials combined on the host in 
 precision -- the same arrangement as the base gem's `#sum`. Compared with
 `a.map { }.sum` that is one dispatch instead of two and no intermediate array.
 
+### Raw GLSL kernels (`GPU::RawKernel`)
+
+> **Warning — trusted code only.** `GPU::RawKernel` passes your GLSL string straight to
+> `glslangValidator` and hands the compiled SPIR-V to the GPU driver, which executes
+> arbitrary shader code with direct access to the bound storage buffers. Untrusted GLSL
+> can hang or reset the GPU, read or overwrite unintended GPU memory through out-of-bounds
+> indexing, or hit bugs in shader compilers. **Never pass untrusted or user-supplied GLSL
+> to `GPU::RawKernel` or `GPU.raw_kernel`.**
+
+For algorithms the tracer cannot express — neighbor stencils, shared-memory tiles,
+in-place updates, or multiple output buffers — you can compile hand-written GLSL compute
+shaders directly, like `cupy.RawKernel`:
+
+```ruby
+stencil = GPU::RawKernel.new(<<~GLSL, buffers: 2, push_constants: 4)
+  #version 450
+  layout(local_size_x = 256) in;
+  layout(set = 0, binding = 0) buffer InBuf  { float src[]; };
+  layout(set = 0, binding = 1) buffer OutBuf { float dst[]; };
+  layout(push_constant) uniform PC { uint n; } pc;
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      if (idx >= pc.n) { return; }
+      float lo = idx > 0u ? src[idx - 1u] : src[idx];
+      float hi = idx + 1u < pc.n ? src[idx + 1u] : src[idx];
+      dst[idx] = lo + src[idx] + hi;
+  }
+GLSL
+
+dst = GPU::SFloat.new(a.size)
+stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
+```
+
+- The entry point is `"main"`. Workgroup size (`local_size_x/y/z`) is declared in GLSL.
+- `buffers:` (required, `1` up to the device's `maxStorageBuffers`) is the number of
+  storage buffer bindings at `set = 0, binding = 0 .. buffers - 1`. Any `GPU::NArray`
+  (including `GPU::SComplex`, stored as interleaved `float32` pairs with last dim `2`) is
+  accepted; buffers may be read, written in place, or shared across bindings.
+- `push_constants:` (default `0`, a multiple of `4` up to the device's limit) is the byte
+  size of the push-constant block. Pass the exact number of packed bytes via `push:`
+  (e.g. `[n, scale].pack("Ve")`), or omit `push:` when `push_constants:` is `0`.
+- `groups:` (required) is an `Integer` (`gx`) or an `Array` of 1 to 3 `Integer`s
+  (`[gx, gy, gz]`), with each count in `0..UINT32_MAX` and `gx` within the device's
+  `maxComputeWorkGroupCount[0]`. A `0` in any dimension validates arguments and returns
+  `nil` without dispatching.
+- `#call` returns `nil` and records the dispatch (labeled `"raw"`) into the same deferred
+  batch as every other kernel.
+- Pipelines are cached in `mruby-gpu-runtime` by `(layout, SPIR-V)`; Ruby `GPU::RawKernel`
+  objects are not cached globally and release their pipeline handle when garbage-collected.
+- If the exact GLSL appears in the AOT table it is loaded from there; otherwise
+  `glslangValidator` compiles it at run time (unless `GPU_KERNEL_AOT=strict`, which raises
+  `GPU::CompileError`).
+
 ### Two rules
 
 - The block runs via `instance_exec` — that is what lets you write `sin(x)` instead of
@@ -442,10 +500,12 @@ precision -- the same arrangement as the base gem's `#sum`. Compared with
 
 ### Not yet
 
-One output. `map` and `GPU.kernel` take at most two inputs and do not broadcast;
-`GPU.fuse` has no reductions, and reductions are float32. No loop whose count depends
-on the data, and no indexing into neighbouring elements: a block knows its element's
-index, but reads only that element. A shader that fails to compile raises
+One output from traced blocks (use `GPU::RawKernel` for multiple outputs). `map` and
+`GPU.kernel` take at most two inputs and do not broadcast;
+`GPU.fuse` has no reductions, and reductions are float32. In traced blocks, no loop whose
+count depends on the data, and no indexing into neighbouring elements: a block knows its
+element's index, but reads only that element (use `GPU::RawKernel` for hand-written GLSL
+when you need arbitrary indexing, shared memory, or data-dependent loops). A shader that fails to compile raises
 `GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
 every failure of the device or the driver; the classes are mruby-gpu-runtime's.
 Two arrays of different shapes in `map2` or a two-input `GPU.kernel` (`[2, 3]` with

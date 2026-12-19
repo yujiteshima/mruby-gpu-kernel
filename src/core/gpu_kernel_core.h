@@ -98,11 +98,28 @@ gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, i
 gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arrays,
                                  int64_t words, int64_t out_dtype);
 
-/* The whole message of the last failure of gpu_kn_compile() or
- * gpu_kn_compile_fused(), "" before there was one. The last-error record
- * holds its first GPU_CORE_MESSAGE_SIZE - 1 bytes, and glslangValidator's
- * output, which the message carries, can be longer: a binding raises
- * GPU::CompileError with this text when the record's is cut. */
+/* Hand-written GLSL compute shader -> a raw kernel of `buffers` storage
+ * buffers at set 0, bindings 0 .. buffers - 1, and `push_constant_size`
+ * bytes of push constants (0, or a multiple of 4 up to the device limit).
+ * For trusted code only: the driver compiles and executes arbitrary shader
+ * code, and glslangValidator compiles untrusted GLSL.
+ *
+ * Uses the AOT table when the exact GLSL is in it; otherwise
+ * glslangValidator compiles it now, unless GPU_KERNEL_AOT=strict. Starts the
+ * device.
+ *
+ * NULL on failure: GPU_CORE_ARGUMENT for counts/sizes that are out of range
+ * or not aligned, the device's kind when it cannot start, GPU_CORE_COMPILE
+ * for GLSL that does not compile (gpu_kn_compile_message() then has the
+ * whole message), and the kind of the pipeline's failure otherwise. */
+gpu_kernel *gpu_kn_compile_raw(const char *glsl, size_t glsl_size, int64_t buffers,
+                               int64_t push_constant_size);
+
+/* The whole message of the last failure of gpu_kn_compile(),
+ * gpu_kn_compile_fused(), or gpu_kn_compile_raw(), "" before there was one.
+ * The last-error record holds its first GPU_CORE_MESSAGE_SIZE - 1 bytes, and
+ * glslangValidator's output, which the message carries, can be longer: a
+ * binding raises GPU::CompileError with this text when the record's is cut. */
 const char *gpu_kn_compile_message(void);
 
 /* Give a kernel back. Never fails and never waits: the runtime keeps its
@@ -111,12 +128,14 @@ const char *gpu_kn_compile_message(void);
 void gpu_kn_release(gpu_kernel *k);
 
 /* What a kernel was compiled with. */
-long gpu_kn_inputs(const gpu_kernel *k);        /* arrays: 1 or 2, or any number for GPU.fuse */
+long gpu_kn_inputs(const gpu_kernel *k);        /* arrays: 1 or 2, or any number for GPU.fuse / GPU::RawKernel */
 long gpu_kn_reduce(const gpu_kernel *k);        /* a GPU_KN_REDUCE_ code */
 long gpu_kn_fused(const gpu_kernel *k);         /* 1 for a kernel of GPU.fuse */
-long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input 0 or 1 (not for GPU.fuse) */
+long gpu_kn_raw(const gpu_kernel *k);           /* 1 for a kernel of GPU::RawKernel */
+long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input 0 or 1 (not for GPU.fuse / GPU::RawKernel) */
 long gpu_kn_out_dtype(const gpu_kernel *k);
 long gpu_kn_words(const gpu_kernel *k);         /* 32-bit words of push constants */
+long gpu_kn_push_constant_size(const gpu_kernel *k); /* bytes of push constants */
 long gpu_kn_precompiled(const gpu_kernel *k);   /* 1 when its SPIR-V came from the table */
 
 /* ---- GPU::Kernel#call ----
@@ -288,6 +307,35 @@ long gpu_kn_aot_set_mode(const char *name);
 /* The value of GPU_KERNEL_AOT when it is set and names no mode, for the
  * warning a binding prints when it loads; NULL otherwise. */
 const char *gpu_kn_aot_bad_setting(void);
+
+/* ---- Raw GLSL kernels ----
+ *
+ * Hand-written GLSL compute shaders dispatched with explicit storage buffers
+ * and workgroup counts. For trusted code only. Like GPU.fuse, the buffers of
+ * a call go into a list, one call each, so that Spinel's ffi_func can call
+ * every function here. The list grows as needed up to the device's storage
+ * buffer limit, and gpu_kn_raw_call() takes and empties it first, whether it
+ * then succeeds or not. */
+
+/* Empty the buffer list for gpu_kn_raw_call(). */
+void gpu_kn_raw_args_reset(void);
+
+/* Add a storage buffer to the list for the next gpu_kn_raw_call(). The caller
+ * keeps the buffer reachable until gpu_kn_raw_call() returns. 0 or -1. */
+long gpu_kn_raw_args_add_buffer(gpu_core_buffer *buf);
+
+/* Check that `k` is a raw kernel and `argc` matches its buffer count.
+ * 0 or -1 (GPU_CORE_ARGUMENT or GPU_CORE_TYPE). */
+long gpu_kn_raw_check_call(const gpu_kernel *k, int64_t argc);
+
+/* Dispatch raw kernel `k` with the buffers in the list, (gx, gy, gz)
+ * workgroups, and optional `push_data` of `push_size` bytes. Takes and
+ * empties the list first, whether it succeeds or not. `push_size` must match
+ * the kernel's declared push_constant_size (0 with NULL allowed when none).
+ * Workgroup counts must be in 0 .. UINT32_MAX, with gx <= max_workgroups; if
+ * any count is 0, validation runs and nothing is dispatched. 0 or -1. */
+long gpu_kn_raw_call(gpu_kernel *k, int64_t gx, int64_t gy, int64_t gz,
+                     const void *push_data, size_t push_size);
 
 #ifdef __cplusplus
 }
