@@ -86,6 +86,59 @@ check "a mode that is none is reported, and taken as auto" $? "$out/bad.err"
 [ $? -eq 0 ] && grep -qx 'ALL SCOPE TESTS PASSED' "$out/scopes.txt"
 check "scopes.rb: the build step compiled what it could tell, and nothing in place of what it could not" $? "$out/scopes.txt" "$out/scopes.err"
 
+# 6. TMPDIR and GLSLANG are passed straight to exec, never through a shell.
+s1="$out/sentinel_tmpdir_cmd"
+s2="$out/sentinel_tmpdir_semi"
+s3="$out/sentinel_tmpdir_tick"
+weird_tmp="$out/dir \"q\" \$(touch $s1); touch $s2; \`touch $s3\`"
+mkdir -p "$weird_tmp"
+TMPDIR="$weird_tmp" GPU_KERNEL_AOT=off "$mruby" "$program" --unseen > "$out/weird_tmp.txt" 2> "$out/weird_tmp.err"
+rc=$?
+results "$out/unseen.txt" > "$out/unseen.results"
+results "$out/weird_tmp.txt" > "$out/weird_tmp.results"
+[ "$rc" -eq 0 ] && grep -q '^made from the table: 0$' "$out/weird_tmp.txt" && cmp -s "$out/unseen.results" "$out/weird_tmp.results"
+check "TMPDIR with spaces, quotes and shell syntax still compiles every kernel" $? "$out/weird_tmp.txt" "$out/weird_tmp.err"
+[ ! -e "$s1" ] && [ ! -e "$s2" ] && [ ! -e "$s3" ]
+check "TMPDIR with shell syntax does not run commands" $?
+[ -z "$(ls -A "$weird_tmp")" ]
+check "TMPDIR temporary files are removed after compiling" $?
+
+TMPDIR="$weird_tmp" "$mruby" -e 'GPU::Kernel.compile("this is not GLSL", 1, 0)' > "$out/bad_glsl.txt" 2> "$out/bad_glsl.err"
+[ $? -ne 0 ] && grep -q 'GPU::CompileError' "$out/bad_glsl.err" && grep -q 'ERROR:' "$out/bad_glsl.err"
+check "a compile failure preserves glslangValidator's output (with weird TMPDIR)" $? "$out/bad_glsl.txt" "$out/bad_glsl.err"
+
+real_glslang=$(command -v glslangValidator || true)
+if [ -n "$real_glslang" ]; then
+  weird_bin="$out/bin \"q\""
+  mkdir -p "$weird_bin"
+  ln -s "$real_glslang" "$weird_bin/glslang \"v\""
+  GLSLANG="$weird_bin/glslang \"v\"" GPU_KERNEL_AOT=off "$mruby" "$program" --unseen > "$out/weird_gl_ok.txt" 2> "$out/weird_gl_ok.err"
+  rc=$?
+  results "$out/weird_gl_ok.txt" > "$out/weird_gl_ok.results"
+  [ "$rc" -eq 0 ] && grep -q '^made from the table: 0$' "$out/weird_gl_ok.txt" && cmp -s "$out/unseen.results" "$out/weird_gl_ok.results"
+  check "GLSLANG path with spaces and quotes still runs" $? "$out/weird_gl_ok.txt" "$out/weird_gl_ok.err"
+fi
+
+s4="$out/sentinel_gl_quote"
+s5="$out/sentinel_gl_cmd"
+s6="$out/sentinel_gl_tick"
+check_bad_glslang() {
+  label=$1; sentinel=$2; val=$3
+  GLSLANG="$val" "$mruby" "$program" --unseen > "$out/gl_$label.txt" 2> "$out/gl_$label.err"
+  [ $? -ne 0 ] && grep -q 'was not compiled when the program was built' "$out/gl_$label.err" && grep -q 'GPU::CompileError' "$out/gl_$label.err" && grep -qF "$val" "$out/gl_$label.err" && [ ! -e "$sentinel" ]
+  check "GLSLANG ($label) is not interpreted by a shell and fails cleanly" $? "$out/gl_$label.txt" "$out/gl_$label.err"
+}
+check_bad_glslang quote "$s4" "glslangValidator\"; touch $s4; \""
+check_bad_glslang cmd   "$s5" "\$(touch $s5)"
+check_bad_glslang tick  "$s6" "\`touch $s6\`"
+
+not_exec="$out/not-executable"
+: > "$not_exec"
+chmod -x "$not_exec"
+GLSLANG="$not_exec" "$mruby" "$program" --unseen > "$out/gl_noexec.txt" 2> "$out/gl_noexec.err"
+[ $? -ne 0 ] && grep -q 'was not compiled when the program was built' "$out/gl_noexec.err" && grep -q 'GPU::CompileError' "$out/gl_noexec.err"
+check "non-executable GLSLANG fails cleanly with the compiler guidance" $? "$out/gl_noexec.txt" "$out/gl_noexec.err"
+
 echo
 echo "$((pass + fail)) tests, $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
