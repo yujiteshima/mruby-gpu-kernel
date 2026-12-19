@@ -660,7 +660,7 @@ module GPUKernelAOT
       else
         site.refused ||= "reduce: is not a Symbol written in the source"
       end
-      inputs = site.arity == "nil" ? ((block_arity(call.block) || 0) > 1 ? 2 : 1) : site.arity.to_i
+      inputs = site.arity == "nil" ? ((ba = block_arity(call.block)) && ba > 1 ? ba : 1) : site.arity.to_i
       base = [LETTERS.index("f")] * inputs
       unless dtypes.nil? || dtypes.type == :nil_node
         list = dtypes.type == :array_node ? dtypes.elements : [dtypes]
@@ -668,7 +668,7 @@ module GPUKernelAOT
         if letters.all? && letters.size == inputs
           base = letters.map { |l| LETTERS.index(l) }
         else
-          site.refused ||= "dtypes: is not one or two of the array classes written in the source"
+          site.refused ||= "dtypes: does not name #{inputs} array class(es) written in the source"
         end
       end
       problems, site.prelude = inspect_block(call.block)

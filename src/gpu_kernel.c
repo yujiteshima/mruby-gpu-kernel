@@ -119,8 +119,140 @@ static mrb_value kernel_s_compile_fused(mrb_state *mrb, mrb_value self) {
   return kernel_adopt(mrb, obj, k, src, src_len);
 }
 
-/* kernel.call(a [, b]) -> GPU::NArray for an element-wise kernel, or the
- * reduced Float for a reduction. */
+/* Stage an Array of integer dtype codes into the core's dtype list. */
+static void stage_dtype_array(mrb_state *mrb, mrb_value ary, int is_output, const char *label) {
+  if (!mrb_array_p(ary)) {
+    gpu_kn_dtypes_reset();
+    mrb_raisef(mrb, E_TYPE_ERROR, "%s expects an Array of dtype codes, got %s",
+               label, mrb_obj_classname(mrb, ary));
+  }
+  const mrb_int len = RARRAY_LEN(ary);
+  for (mrb_int i = 0; i < len; i++) {
+    mrb_value e = RARRAY_PTR(ary)[i];
+    if (!mrb_integer_p(e)) {
+      gpu_kn_dtypes_reset();
+      mrb_raisef(mrb, E_TYPE_ERROR, "%s expects Integer dtype codes, got %s",
+                 label, mrb_obj_classname(mrb, e));
+    }
+    long rc = is_output ? gpu_kn_dtypes_add_out((int64_t)mrb_integer(e))
+                        : gpu_kn_dtypes_add_in((int64_t)mrb_integer(e));
+    if (rc != 0) {
+      gpu_kn_dtypes_reset();
+      gpu_mrb_raise_last(mrb);
+    }
+  }
+}
+
+/* GPU::Kernel.compile_ex(glsl_source, in_dtypes, out_dtypes,
+ *                        reduce_code = 0, shape = 0) -> GPU::Kernel */
+static mrb_value kernel_s_compile_ex(mrb_state *mrb, mrb_value self) {
+  const char *src;
+  mrb_int src_len, reduce = 0, shape = 0;
+  mrb_value in_ary, out_ary;
+  mrb_get_args(mrb, "sAA|ii", &src, &src_len, &in_ary, &out_ary, &reduce, &shape);
+  gpu_kn_dtypes_reset();
+  stage_dtype_array(mrb, in_ary, 0, "compile_ex in_dtypes");
+  stage_dtype_array(mrb, out_ary, 1, "compile_ex out_dtypes");
+  struct RData *obj = mrb_data_object_alloc(mrb, mrb_class_ptr(self), NULL, NULL);
+  gpu_kernel *k = gpu_kn_compile_ex(src, (size_t)src_len, reduce, shape);
+  if (!k) raise_compile_failure(mrb);
+  return kernel_adopt(mrb, obj, k, src, src_len);
+}
+
+/* GPU::Kernel.compile_fused_ex(glsl_source, arrays, words, out_dtypes) ->
+ * GPU::Kernel, for multi-output GPU::Fused#specialize. */
+static mrb_value kernel_s_compile_fused_ex(mrb_state *mrb, mrb_value self) {
+  const char *src;
+  mrb_int src_len, arrays, words;
+  mrb_value out_ary;
+  mrb_get_args(mrb, "siiA", &src, &src_len, &arrays, &words, &out_ary);
+  gpu_kn_dtypes_reset();
+  stage_dtype_array(mrb, out_ary, 1, "compile_fused_ex out_dtypes");
+  struct RData *obj = mrb_data_object_alloc(mrb, mrb_class_ptr(self), NULL, NULL);
+  gpu_kernel *k = gpu_kn_compile_fused_ex(src, (size_t)src_len, arrays, words);
+  if (!k) raise_compile_failure(mrb);
+  return kernel_adopt(mrb, obj, k, src, src_len);
+}
+
+/* GPU::Kernel.max_storage_buffers -> Integer (starts device if needed). */
+static mrb_value kernel_s_max_storage_buffers(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  int64_t limit = gpu_kn_max_storage_buffers();
+  if (limit < 0) gpu_mrb_raise_last(mrb);
+  return mrb_int_value(mrb, (mrb_int)limit);
+}
+
+/* kernel.outputs -> Integer (number of output arrays). */
+static mrb_value kernel_outputs(mrb_state *mrb, mrb_value self) {
+  return mrb_int_value(mrb, (mrb_int)gpu_kn_outputs(kernel_get(mrb, self)));
+}
+
+/* kernel.out_dtypes -> Array<Integer> (dtype code for each output array). */
+static mrb_value kernel_out_dtypes(mrb_state *mrb, mrb_value self) {
+  gpu_kernel *k = kernel_get(mrb, self);
+  const long n = gpu_kn_outputs(k);
+  mrb_value ary = mrb_ary_new_capa(mrb, (mrb_int)n);
+  for (long i = 0; i < n; i++) {
+    mrb_ary_push(mrb, ary, mrb_int_value(mrb, (mrb_int)gpu_kn_out_dtype_at(k, i)));
+  }
+  return ary;
+}
+
+/* Stage validated GPU::NArray objects from `args_ary` into the core's
+ * call-argument list. */
+static void stage_call_inputs(mrb_state *mrb, mrb_value args_ary, mrb_int argc) {
+  gpu_kn_call_args_reset();
+  for (mrb_int i = 0; i < argc; i++) {
+    gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, RARRAY_PTR(args_ary)[i]);
+    if (!buf || gpu_kn_call_args_add(buf) != 0) {
+      gpu_kn_call_args_reset();
+      if (!buf) {
+        mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
+                   mrb_obj_classname(mrb, RARRAY_PTR(args_ary)[i]));
+      }
+      gpu_mrb_raise_last(mrb);
+    }
+  }
+}
+
+/* Look up Ruby dtype classes for all `outputs` outputs of `k` BEFORE creating
+ * any GPU buffers, stored in a GC-managed Ruby Array so an exception cannot
+ * leak heap memory. */
+static mrb_value lookup_output_classes(mrb_state *mrb, const gpu_kernel *k, long outputs) {
+  mrb_value classes = mrb_ary_new_capa(mrb, (mrb_int)outputs);
+  for (long i = 0; i < outputs; i++) {
+    mrb_ary_push(mrb, classes, mrb_obj_value(dtype_class(mrb, gpu_kn_out_dtype_at(k, i))));
+  }
+  return classes;
+}
+
+/* Take `nout` output buffers from the core and wrap them into either a single
+ * GPU::NArray (when !multi_output) or the pre-allocated Array `out_ary`. */
+static mrb_value wrap_outputs(mrb_state *mrb, mrb_value classes, mrb_value out_ary,
+                              long nout, int multi_output) {
+  if (!multi_output) {
+    gpu_core_buffer *out = gpu_kn_take_output(0);
+    if (!out) {
+      gpu_kn_outputs_reset();
+      mrb_raise(mrb, E_RUNTIME_ERROR, "GPU kernel output buffer missing");
+    }
+    return gpu_rt_buffer_wrap(mrb, mrb_class_ptr(RARRAY_PTR(classes)[0]), out);
+  }
+  int ai = mrb_gc_arena_save(mrb);
+  for (long i = 0; i < nout; i++) {
+    gpu_core_buffer *buf = gpu_kn_take_output(i);
+    if (!buf) {
+      gpu_kn_outputs_reset();
+      mrb_raise(mrb, E_RUNTIME_ERROR, "GPU kernel output buffer missing");
+    }
+    mrb_ary_push(mrb, out_ary, gpu_rt_buffer_wrap(mrb, mrb_class_ptr(RARRAY_PTR(classes)[i]), buf));
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return out_ary;
+}
+
+/* kernel.call(*arrays) -> GPU::NArray (or Array of GPU::NArray for a
+ * multi-output kernel), or the reduced Float for a reduction. */
 static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv;
   mrb_int argc;
@@ -128,61 +260,75 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
 
   gpu_kernel *k = kernel_get(mrb, self);
   if (gpu_kn_check_call(k, argc) != 0) gpu_mrb_raise_last(mrb);
+  const long inputs = gpu_kn_inputs(k);
+  const long outputs = gpu_kn_outputs(k);
+  const int multi_output = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@multi_output")));
 
   struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
 
-  /* Copy out of the VM stack before allocating anything. */
-  mrb_value args[2] = {mrb_nil_value(), mrb_nil_value()};
-  gpu_rt_buffer *in[2] = {NULL, NULL};
+  /* Keep all input arrays in a Ruby Array rooted on the VM stack so invoking
+   * #variant cannot invalidate pointers or lose GC roots. */
+  mrb_value args_ary = mrb_ary_new_from_values(mrb, argc, argv);
   for (mrb_int i = 0; i < argc; i++) {
-    args[i] = argv[i];
-    in[i] = gpu_rt_buffer_check(mrb, args[i]);
-    if (!in[i]) {
+    mrb_value arg = RARRAY_PTR(args_ary)[i];
+    if (!gpu_rt_buffer_check(mrb, arg)) {
       mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
-                 mrb_obj_classname(mrb, args[i]));
+                 mrb_obj_classname(mrb, arg));
     }
     /* A GPU::SComplex of shape S is a float32 buffer of shape S + [2]. As a
      * float32 array its real and imaginary parts would be separate elements,
      * and the result would not be complex: refuse it, as GPU.fuse does. */
-    if (mrb_obj_is_kind_of(mrb, args[i], scomplex)) {
+    if (mrb_obj_is_kind_of(mrb, arg, scomplex)) {
       mrb_raisef(mrb, E_TYPE_ERROR,
         "a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, "
         "got %s as argument %i (a block has no complex numbers; "
         "take #real or #magnitude first)",
-        mrb_obj_classname(mrb, args[i]), i + 1);
+        mrb_obj_classname(mrb, arg), i + 1);
     }
   }
 
   /* One shape; and a kernel reads its inputs as the dtypes it was compiled
    * for. For other arrays the Ruby side compiles the block again, and keeps
    * that kernel in @variants, which is also what keeps it alive here. */
-  const long needs_variant = gpu_kn_check_arrays(k, in[0], in[1]);
-  if (needs_variant < 0) gpu_mrb_raise_last(mrb);
+  stage_call_inputs(mrb, args_ary, argc);
+  const long needs_variant = gpu_kn_call_check_arrays(k);
+  if (needs_variant < 0) {
+    gpu_kn_call_args_reset();
+    gpu_mrb_raise_last(mrb);
+  }
   if (needs_variant) {
-    const long inputs = gpu_kn_inputs(k);
-    mrb_value codes[2] = {
-      mrb_fixnum_value(gpu_core_buffer_dtype(in[0])),
-      mrb_fixnum_value(in[1] ? gpu_core_buffer_dtype(in[1]) : GPU_CORE_DTYPE_FLOAT32)
-    };
+    mrb_value codes_ary = mrb_ary_new_capa(mrb, argc);
+    for (mrb_int i = 0; i < argc; i++) {
+      gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, RARRAY_PTR(args_ary)[i]);
+      mrb_ary_push(mrb, codes_ary, mrb_fixnum_value(gpu_core_buffer_dtype(buf)));
+    }
+    gpu_kn_call_args_reset();
     mrb_value variant = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "variant"),
-                                         (mrb_int)inputs, codes);
+                                         RARRAY_LEN(codes_ary), RARRAY_PTR(codes_ary));
     k = kernel_get(mrb, variant);
-    if (gpu_kn_check_variant(k, inputs, in[0], in[1]) != 0) gpu_mrb_raise_last(mrb);
+    /* Re-stage after running Ruby: #variant may have called another kernel. */
+    stage_call_inputs(mrb, args_ary, argc);
+    if (gpu_kn_call_check_variant(k, inputs, outputs) != 0 ||
+        gpu_kn_call_check_arrays(k) != 0) {
+      gpu_kn_call_args_reset();
+      gpu_mrb_raise_last(mrb);
+    }
   }
 
   if (gpu_kn_reduce(k) == GPU_KN_REDUCE_NONE) {
-    /* The class is looked up before the array exists: nothing may raise
-     * between the core's return and the wrap. */
-    struct RClass *klass = dtype_class(mrb, gpu_kn_out_dtype(k));
+    /* Look up classes and allocate the return Array before creating buffers:
+     * nothing may raise between gpu_kn_call_ex() and wrapping its outputs. */
+    mrb_value classes = lookup_output_classes(mrb, k, outputs);
+    mrb_value out_ary = multi_output ? mrb_ary_new_capa(mrb, (mrb_int)outputs) : mrb_nil_value();
     gpu_mrb_collect_for(mrb);
-    gpu_core_buffer *out = gpu_kn_call(k, in[0], in[1]);
-    if (!out) gpu_mrb_raise_last(mrb);
-    return gpu_rt_buffer_wrap(mrb, klass, out);
+    long nout = gpu_kn_call_ex(k);
+    if (nout < 0) gpu_mrb_raise_last(mrb);
+    return wrap_outputs(mrb, classes, out_ary, nout, multi_output);
   }
 
   double result = 0.0;
   gpu_mrb_collect_for(mrb);
-  if (gpu_kn_call_reduce(k, in[0], in[1], &result) != 0) gpu_mrb_raise_last(mrb);
+  if (gpu_kn_call_reduce_ex(k, &result) != 0) gpu_mrb_raise_last(mrb);
   return mrb_float_value(mrb, (mrb_float)result);
 }
 
@@ -318,16 +464,24 @@ static mrb_value fused_signature_for(mrb_state *mrb, mrb_value self) {
   return mrb_str_new_cstr(mrb, gpu_kn_fuse_signature());
 }
 
-/* fused.call(*args) -> a new array, in one dispatch. Each argument is an
- * array or a number; the result has the arrays' broadcast shape and the
- * dtype of the block's expression. */
+/* fused.call(*args) -> a new array (or Array of new arrays for a multi-output
+ * block), in one dispatch. Each argument is an array or a number; the result
+ * has the arrays' broadcast shape and the dtype(s) of the block's expression(s). */
 static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv;
   mrb_int argc;
   mrb_value args[GPU_KN_FUSE_MAX_ARGS];
   fuse_take_args(mrb, self, args, &argv, &argc);
+  mrb_value outputs_v = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@outputs"));
+  const long outputs = mrb_nil_p(outputs_v) ? 1
+    : (mrb_integer_p(outputs_v) ? (long)mrb_integer(outputs_v) : -1);
+  if (outputs < 1) {
+    mrb_raise(mrb, E_TYPE_ERROR, "a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new");
+  }
+  const int multi_output = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@multi_output")));
+
   fuse_plan(mrb, self, args, argc);
-  if (gpu_kn_fuse_check_device() != 0) gpu_mrb_raise_last(mrb);
+  if (gpu_kn_fuse_check_device_ex(outputs) != 0) gpu_mrb_raise_last(mrb);
 
   /* The kernel for this signature: compiled by the Ruby side the first time,
    * and kept in @kernels, which is also what keeps it alive here. */
@@ -341,11 +495,16 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
     kernel = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "specialize"), 1, &sig);
   }
   gpu_kernel *k = kernel_get(mrb, kernel);
+  if (gpu_kn_outputs(k) != outputs) {
+    mrb_raisef(mrb, E_RUNTIME_ERROR,
+      "GPU.fuse: expected a kernel with %d output(s) for %v, got %d",
+      (int)outputs, sig, (int)gpu_kn_outputs(k));
+  }
 
-  /* The class is looked up, not kept: mruby-gpu-narray owns it. Looked up
-   * before the array exists, because the lookup can raise and nothing would
-   * free the array then. */
-  struct RClass *klass = dtype_class(mrb, gpu_kn_out_dtype(k));
+  /* The classes are looked up and the return Array allocated before any GPU
+   * buffer exists, because nothing may raise between dispatch and wrapping. */
+  mrb_value classes = lookup_output_classes(mrb, k, outputs);
+  mrb_value out_ary = multi_output ? mrb_ary_new_capa(mrb, (mrb_int)outputs) : mrb_nil_value();
 
   /* Ruby may have run since the plan: #specialize, or the default of
    * @kernels, which mrb_hash_get runs for a signature the Hash does not
@@ -358,9 +517,14 @@ static mrb_value fused_call(mrb_state *mrb, mrb_value self) {
       "GPU.fuse: the arguments changed while the kernel for %v was made", sig);
   }
   gpu_mrb_collect_for(mrb);
-  gpu_core_buffer *out = gpu_kn_fuse_call(k);
-  if (!out) gpu_mrb_raise_last(mrb);
-  return gpu_rt_buffer_wrap(mrb, klass, out);
+  if (!multi_output) {
+    gpu_core_buffer *out = gpu_kn_fuse_call(k);
+    if (!out) gpu_mrb_raise_last(mrb);
+    return gpu_rt_buffer_wrap(mrb, mrb_class_ptr(RARRAY_PTR(classes)[0]), out);
+  }
+  long nout = gpu_kn_fuse_call_ex(k);
+  if (nout < 0) gpu_mrb_raise_last(mrb);
+  return wrap_outputs(mrb, classes, out_ary, nout, 1);
 }
 
 /* kernel.precompiled? -> true when the kernel's SPIR-V came from the table of
@@ -576,8 +740,13 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   struct RClass *kernel = mrb_define_class_under(mrb, gpu, "Kernel", mrb->object_class);
   MRB_SET_INSTANCE_TT(kernel, MRB_TT_CDATA);
   mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_ARG(3, 3));
+  mrb_define_class_method(mrb, kernel, "compile_ex", kernel_s_compile_ex, MRB_ARGS_ARG(3, 2));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
+  mrb_define_method(mrb, kernel, "outputs", kernel_outputs, MRB_ARGS_NONE());
+  mrb_define_method(mrb, kernel, "out_dtypes", kernel_out_dtypes, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));
+  mrb_define_class_method(mrb, kernel, "compile_fused_ex", kernel_s_compile_fused_ex, MRB_ARGS_REQ(4));
+  mrb_define_class_method(mrb, kernel, "max_storage_buffers", kernel_s_max_storage_buffers, MRB_ARGS_NONE());
   mrb_define_method(mrb, kernel, "precompiled?", kernel_precompiled_p, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "precompiled", kernel_s_precompiled, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "precompiled?", kernel_s_precompiled_p, MRB_ARGS_REQ(1));
