@@ -1143,6 +1143,37 @@ module GPU
     @fused_cache[source] ||= Kernel.compile_fused(source, arrays, words, out_code)
   end
 
+  # A hand-written GLSL compute shader dispatched directly on GPU::NArray
+  # buffers, for what the tracer cannot express (like cupy.RawKernel).
+  #
+  # FOR TRUSTED CODE ONLY: glslangValidator parses and compiles the GLSL
+  # source, and the GPU driver compiles and executes arbitrary shader code
+  # with direct access to the bound storage buffers. Never pass untrusted or
+  # user-supplied GLSL.
+  #
+  #   k = GPU::RawKernel.new(glsl, buffers: 2, push_constants: 4)
+  #   k.call(a, b, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
+  #
+  # Entry point is "main". Bindings are set = 0, binding = 0 .. buffers - 1.
+  # push_constants is the byte size of the push-constant block (0 or a
+  # multiple of 4). #call returns nil and joins the deferred batch.
+  class RawKernel
+    def self.new(source, buffers:, push_constants: 0)
+      compile(source, buffers, push_constants)
+    end
+
+    def call(*args, groups:, push: nil)
+      _call(args, groups, push)
+    end
+  end
+
+  # GPU.raw_kernel(source, buffers:, push_constants: 0) -> GPU::RawKernel
+  #
+  # For trusted code only; see GPU::RawKernel.
+  def self.raw_kernel(source, buffers:, push_constants: 0)
+    RawKernel.new(source, buffers: buffers, push_constants: push_constants)
+  end
+
   class NArray
     # na.map { |x| x * 2 + sin(x) } -- the block becomes one GPU kernel, so the
     # whole expression is a single dispatch no matter how long it is. The

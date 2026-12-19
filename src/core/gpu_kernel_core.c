@@ -59,11 +59,12 @@ typedef char kn_fuse_words_agree[GPU_KN_FUSE_MAX_WORDS == GPU_KERNEL_FUSE_MAX_WO
 
 struct gpu_kernel {
   gpu_core_pipeline *pipeline;
-  int inputs;        /* input arrays: 1 or 2, or any number for a kernel of GPU.fuse */
+  int inputs;        /* input arrays: 1 or 2, any number for GPU.fuse, or storage buffers for GPU::RawKernel */
   int reduce;        /* GPU_KN_REDUCE_NONE for element-wise, else how partials combine */
-  int words;         /* 32-bit words of push constants: 1, 7 with the shape, or what GPU.fuse needs */
+  int words;         /* 32-bit words of push constants: 1, 7 with the shape, or what GPU.fuse / GPU::RawKernel needs */
   int fused;         /* compiled for GPU.fuse: dispatched by gpu_kn_fuse_call() */
-  long in_dtype[2];  /* what the shader reads its inputs as (not for GPU.fuse) */
+  int raw;           /* compiled for GPU::RawKernel: dispatched by gpu_kn_raw_call() */
+  long in_dtype[2];  /* what the shader reads its inputs as (not for GPU.fuse or GPU::RawKernel) */
   long out_dtype;    /* what it writes */
   int shape;         /* the block reads index(d): the push constants carry the shape */
   int precompiled;   /* its SPIR-V came from the table, not from glslangValidator */
@@ -422,8 +423,11 @@ static long pipeline_failure_kind(long kind) {
   }
 }
 
-/* GLSL source -> a kernel whose layout is `inputs` + 1 storage buffers and
- * `words` 32-bit words of push constants.
+enum { KN_KIND_NORMAL = 0, KN_KIND_FUSED, KN_KIND_RAW };
+
+/* GLSL source -> a kernel whose layout is `inputs` + 1 storage buffers (or
+ * `inputs` storage buffers for a raw kernel) and `words` 32-bit words of push
+ * constants.
  *
  * The SPIR-V is the table's when the source is in the table of kernels that
  * were compiled when the program was built; otherwise the source is
@@ -431,7 +435,7 @@ static long pipeline_failure_kind(long kind) {
  * GPU_KERNEL_AOT's to say (gpu_kn_aot_mode()): nothing, a line on stderr, or
  * an error in place of the compile. */
 static gpu_kernel *compile_kernel(const char *src, size_t src_len, int inputs, int reduce,
-                                  int words, int fused, int64_t in_dtypes, int64_t out_dtype,
+                                  int words, int kind, int64_t in_dtypes, int64_t out_dtype,
                                   int shape) {
   if (out_dtype < 0 || out_dtype >= GPU_CORE_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
     compile_failf(GPU_CORE_ARGUMENT, "unknown dtype codes %lld and %lld",
@@ -478,10 +482,15 @@ static gpu_kernel *compile_kernel(const char *src, size_t src_len, int inputs, i
 
   /* (a, out) or (a, b, out) with { uint n; } as push constants; a kernel of
    * GPU.fuse has as many inputs and words as its GLSL declares
-   * (gpu_kn_fuse_check_device() has checked them against the device). */
-  gpu_core_pipeline *pipeline = gpu_core_pipeline_create(spv, spv_size, (uint32_t)inputs + 1,
+   * (gpu_kn_fuse_check_device() has checked them against the device); a raw
+   * kernel binds `inputs` storage buffers directly (no extra output buffer). */
+  const uint32_t storage_buffers = (kind == KN_KIND_RAW) ? (uint32_t)inputs
+                                                         : (uint32_t)inputs + 1;
+  const char *label = (kind == KN_KIND_RAW) ? "raw"
+                    : (kind == KN_KIND_FUSED) ? "fuse" : "kernel";
+  gpu_core_pipeline *pipeline = gpu_core_pipeline_create(spv, spv_size, storage_buffers,
                                                          (uint32_t)words * sizeof(uint32_t), 0,
-                                                         fused ? "fuse" : "kernel");
+                                                         label);
   int precompiled = compiled == NULL;
   free(compiled);
   if (!pipeline) {
@@ -517,7 +526,8 @@ static gpu_kernel *compile_kernel(const char *src, size_t src_len, int inputs, i
   k->inputs = inputs;
   k->reduce = reduce;
   k->words = words;
-  k->fused = fused;
+  k->fused = (kind == KN_KIND_FUSED);
+  k->raw = (kind == KN_KIND_RAW);
   k->in_dtype[0] = (long)(in_dtypes & 3);
   k->in_dtype[1] = (long)((in_dtypes >> 2) & 3);
   k->out_dtype = (long)out_dtype;
@@ -540,8 +550,8 @@ gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, i
     compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile: no GLSL");
     return NULL;
   }
-  return compile_kernel(glsl, glsl_size, (int)inputs, (int)reduce, shape ? KN_SHAPE_WORDS : 1, 0,
-                        in_dtypes, out_dtype, shape ? 1 : 0);
+  return compile_kernel(glsl, glsl_size, (int)inputs, (int)reduce, shape ? KN_SHAPE_WORDS : 1,
+                        KN_KIND_NORMAL, in_dtypes, out_dtype, shape ? 1 : 0);
 }
 
 gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arrays,
@@ -556,8 +566,47 @@ gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arr
     compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile_fused: no GLSL");
     return NULL;
   }
-  return compile_kernel(glsl, glsl_size, (int)arrays, GPU_KN_REDUCE_NONE, (int)words, 1, 0,
-                        out_dtype, 0);
+  return compile_kernel(glsl, glsl_size, (int)arrays, GPU_KN_REDUCE_NONE, (int)words, KN_KIND_FUSED,
+                        0, out_dtype, 0);
+}
+
+gpu_kernel *gpu_kn_compile_raw(const char *glsl, size_t glsl_size, int64_t buffers,
+                               int64_t push_constant_size) {
+  if (!glsl) {
+    compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile_raw: no GLSL");
+    return NULL;
+  }
+  if (buffers < 1) {
+    compile_failf(GPU_CORE_ARGUMENT,
+      "a raw kernel takes at least 1 storage buffer, got %lld", (long long)buffers);
+    return NULL;
+  }
+  if (push_constant_size < 0 || push_constant_size % 4 != 0) {
+    compile_failf(GPU_CORE_ARGUMENT,
+      "push_constants must be a non-negative multiple of 4 bytes, got %lld",
+      (long long)push_constant_size);
+    return NULL;
+  }
+  if (gpu_core_start() != 0) {
+    compile_keep_record();
+    return NULL;
+  }
+  const int64_t max_storage = gpu_core_max_storage_buffers();
+  if (buffers > max_storage || buffers > INT32_MAX) {
+    compile_failf(GPU_CORE_ARGUMENT,
+      "a raw kernel takes 1 to %lld storage buffers on this device, got %lld",
+      (long long)max_storage, (long long)buffers);
+    return NULL;
+  }
+  const int64_t max_push = gpu_core_max_push_constant_size();
+  if (push_constant_size > max_push || push_constant_size > INT32_MAX) {
+    compile_failf(GPU_CORE_ARGUMENT,
+      "a raw kernel takes at most %lld bytes of push constants on this device, got %lld",
+      (long long)max_push, (long long)push_constant_size);
+    return NULL;
+  }
+  return compile_kernel(glsl, glsl_size, (int)buffers, GPU_KN_REDUCE_NONE,
+                        (int)(push_constant_size / 4), KN_KIND_RAW, 0, 0, 0);
 }
 
 void gpu_kn_release(gpu_kernel *k) {
@@ -571,8 +620,12 @@ void gpu_kn_release(gpu_kernel *k) {
 long gpu_kn_inputs(const gpu_kernel *k)      { return k ? k->inputs : 0; }
 long gpu_kn_reduce(const gpu_kernel *k)      { return k ? k->reduce : 0; }
 long gpu_kn_fused(const gpu_kernel *k)       { return k ? k->fused : 0; }
+long gpu_kn_raw(const gpu_kernel *k)         { return k ? k->raw : 0; }
 long gpu_kn_out_dtype(const gpu_kernel *k)   { return k ? k->out_dtype : 0; }
 long gpu_kn_words(const gpu_kernel *k)       { return k ? k->words : 0; }
+long gpu_kn_push_constant_size(const gpu_kernel *k) {
+  return k ? (long)((size_t)k->words * sizeof(uint32_t)) : 0;
+}
 long gpu_kn_precompiled(const gpu_kernel *k) { return k ? k->precompiled : 0; }
 
 long gpu_kn_in_dtype(const gpu_kernel *k, long i) {
@@ -586,6 +639,10 @@ long gpu_kn_check_call(const gpu_kernel *k, int64_t argc) {
   if (k->fused) {
     return gpu_core_fail(GPU_CORE_TYPE,
       "this kernel was compiled for GPU.fuse; call the object GPU.fuse returned");
+  }
+  if (k->raw) {
+    return gpu_core_fail(GPU_CORE_TYPE,
+      "this kernel was compiled for GPU::RawKernel; call that object");
   }
   if (argc != k->inputs) {
     return gpu_core_fail(GPU_CORE_ARGUMENT,
@@ -649,7 +706,7 @@ long gpu_kn_check_arrays(const gpu_kernel *k, const gpu_core_buffer *a, const gp
 
 long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_buffer *a,
                           const gpu_core_buffer *b) {
-  if (!k || !a || (inputs == 2 && !b) || k->fused || k->inputs != inputs ||
+  if (!k || !a || (inputs == 2 && !b) || k->fused || k->raw || k->inputs != inputs ||
       gpu_core_buffer_dtype(a) != k->in_dtype[0] ||
       (inputs == 2 && gpu_core_buffer_dtype(b) != k->in_dtype[1])) {
     return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
@@ -695,9 +752,11 @@ static long prepare_call(const gpu_kernel *k, gpu_core_buffer *const in[2], uint
 
 gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b) {
   if (check_inputs("gpu_kn_call", k, a, b) != 0) return NULL;
-  if (k->fused || k->reduce != GPU_KN_REDUCE_NONE) {
+  if (k->fused || k->raw || k->reduce != GPU_KN_REDUCE_NONE) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call: this kernel is %s",
-                  k->fused ? "GPU.fuse's (gpu_kn_fuse_call)" : "a reduction (gpu_kn_call_reduce)");
+                  k->fused ? "GPU.fuse's (gpu_kn_fuse_call)"
+                  : k->raw ? "GPU::RawKernel's (gpu_kn_raw_call)"
+                           : "a reduction (gpu_kn_call_reduce)");
     return NULL;
   }
   gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
@@ -737,9 +796,11 @@ gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer 
 long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, double *out) {
   if (check_inputs("gpu_kn_call_reduce", k, a, b) != 0) return -1;
   if (!out) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: no place for the result");
-  if (k->fused || k->reduce == GPU_KN_REDUCE_NONE) {
+  if (k->fused || k->raw || k->reduce == GPU_KN_REDUCE_NONE) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: this kernel is %s",
-                         k->fused ? "GPU.fuse's (gpu_kn_fuse_call)" : "element-wise (gpu_kn_call)");
+                         k->fused ? "GPU.fuse's (gpu_kn_fuse_call)"
+                         : k->raw ? "GPU::RawKernel's (gpu_kn_raw_call)"
+                                  : "element-wise (gpu_kn_call)");
   }
   gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
   const uint32_t n = (uint32_t)gpu_core_buffer_count(a);
@@ -1161,4 +1222,139 @@ long gpu_kn_aot_set_mode(const char *name) {
 
 const char *gpu_kn_aot_bad_setting(void) {
   return gpu_kernel_aot_bad_setting();
+}
+
+/* ---- Raw GLSL kernels ----
+ *
+ * The buffers of the call that is being made. One list for the process,
+ * emptied at the start of gpu_kn_raw_call() so no buffer pointer outlives
+ * the call. Unlike GPU.fuse, the list grows as needed up to the device's
+ * storage-buffer limit. */
+
+static gpu_core_buffer **raw_bufs = NULL;
+static size_t raw_argc = 0;
+static size_t raw_cap = 0;
+
+void gpu_kn_raw_args_reset(void) {
+  if (raw_bufs && raw_argc > 0) memset(raw_bufs, 0, raw_argc * sizeof(*raw_bufs));
+  raw_argc = 0;
+}
+
+long gpu_kn_raw_args_add_buffer(gpu_core_buffer *buf) {
+  if (!buf) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_raw_args_add_buffer: no buffer");
+  if (raw_argc == raw_cap) {
+    if (raw_cap > SIZE_MAX / 2 / sizeof(*raw_bufs)) {
+      return gpu_core_fail(GPU_CORE_NO_MEMORY, "out of host memory for raw kernel arguments");
+    }
+    size_t cap = raw_cap ? raw_cap * 2 : 16;
+    gpu_core_buffer **grown = (gpu_core_buffer **)realloc(raw_bufs, cap * sizeof(*raw_bufs));
+    if (!grown) {
+      return gpu_core_fail(GPU_CORE_NO_MEMORY, "out of host memory for raw kernel arguments");
+    }
+    raw_bufs = grown;
+    raw_cap = cap;
+  }
+  raw_bufs[raw_argc++] = buf;
+  return 0;
+}
+
+long gpu_kn_raw_check_call(const gpu_kernel *k, int64_t argc) {
+  if (!k) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_raw_check_call: no kernel");
+  if (!k->raw) {
+    return gpu_core_fail(GPU_CORE_TYPE, "this kernel was not compiled as a GPU::RawKernel");
+  }
+  if (argc != k->inputs) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "this raw kernel takes %d buffer(s), got %lld", k->inputs, (long long)argc);
+  }
+  return 0;
+}
+
+long gpu_kn_raw_call(gpu_kernel *k, int64_t gx, int64_t gy, int64_t gz,
+                     const void *push_data, size_t push_size) {
+  gpu_core_buffer *stack_bufs[16];
+  gpu_core_buffer **bufs = NULL;
+  gpu_core_buffer **heap_bufs = NULL;
+  const size_t argc = raw_argc;
+
+  if (argc > 0) {
+    if (argc <= 16) {
+      bufs = stack_bufs;
+    } else {
+      heap_bufs = (gpu_core_buffer **)malloc(argc * sizeof(*heap_bufs));
+      if (!heap_bufs) {
+        gpu_kn_raw_args_reset();
+        return gpu_core_fail(GPU_CORE_NO_MEMORY, "out of host memory for raw kernel arguments");
+      }
+      bufs = heap_bufs;
+    }
+    memcpy(bufs, raw_bufs, argc * sizeof(*bufs));
+  }
+  gpu_kn_raw_args_reset();
+
+  long rc = -1;
+  if (!k) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_raw_call: no kernel");
+    goto out;
+  }
+  if (!k->raw) {
+    gpu_core_fail(GPU_CORE_TYPE, "this kernel was not compiled as a GPU::RawKernel");
+    goto out;
+  }
+  if (argc != (size_t)k->inputs) {
+    gpu_core_fail(GPU_CORE_ARGUMENT,
+      "this raw kernel takes %d buffer(s), got %zu", k->inputs, argc);
+    goto out;
+  }
+  const size_t expect_push = (size_t)k->words * sizeof(uint32_t);
+  if (push_size != expect_push) {
+    if (expect_push == 0) {
+      gpu_core_fail(GPU_CORE_ARGUMENT,
+        "this raw kernel takes no push constants, got %zu bytes", push_size);
+    } else {
+      gpu_core_fail(GPU_CORE_ARGUMENT,
+        "this raw kernel expects %zu bytes of push constants, got %zu",
+        expect_push, push_size);
+    }
+    goto out;
+  }
+  if (push_size > 0 && !push_data) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_raw_call: push constants missing");
+    goto out;
+  }
+  if (gx < 0 || gy < 0 || gz < 0 ||
+      (uint64_t)gx > UINT32_MAX || (uint64_t)gy > UINT32_MAX || (uint64_t)gz > UINT32_MAX) {
+    gpu_core_fail(GPU_CORE_ARGUMENT,
+      "workgroup counts must be in 0..%u, got [%lld, %lld, %lld]",
+      UINT32_MAX, (long long)gx, (long long)gy, (long long)gz);
+    goto out;
+  }
+  if (gpu_core_start() != 0) goto out;
+  const int64_t max_groups = gpu_core_max_workgroups();
+  if (gx > max_groups) {
+    gpu_core_fail(GPU_CORE_ARGUMENT,
+      "workgroup count x (%lld) exceeds device limit (%lld)",
+      (long long)gx, (long long)max_groups);
+    goto out;
+  }
+  if (gx == 0 || gy == 0 || gz == 0) {
+    rc = 0;
+    goto out;
+  }
+  gpu_core_dispatch_desc dispatch;
+  memset(&dispatch, 0, sizeof(dispatch));
+  dispatch.pipeline = k->pipeline;
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)argc;
+  dispatch.push_constants = push_size > 0 ? push_data : NULL;
+  dispatch.push_constant_size = (uint32_t)push_size;
+  dispatch.groups[0] = (uint32_t)gx;
+  dispatch.groups[1] = (uint32_t)gy;
+  dispatch.groups[2] = (uint32_t)gz;
+  dispatch.label = "raw";
+  rc = gpu_core_dispatch(&dispatch);
+
+out:
+  free(heap_bufs);
+  return rc;
 }

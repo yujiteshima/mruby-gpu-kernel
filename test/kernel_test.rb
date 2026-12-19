@@ -1115,6 +1115,317 @@ assert_true("a Float halfway between two float32 values is the even one (1.00000
               got == float_bits.(GPU::SFloat[halfway].to_a[0]), "0x%08x" % got)
 end
 
+# ---- GPU::RawKernel (hand-written GLSL, for trusted code only) ----
+raw_scale_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 256) in;
+  layout(set = 0, binding = 0) buffer InBuf { float src[]; };
+  layout(set = 0, binding = 1) buffer OutBuf { float dst[]; };
+  layout(push_constant) uniform PC { uint n; float scale; } pc;
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      if (idx >= pc.n) { return; }
+      dst[idx] = src[idx] * pc.scale + 1.0;
+  }
+GLSL
+
+raw_scale = GPU::RawKernel.new(raw_scale_src, buffers: 2, push_constants: 8)
+assert_true("GPU::RawKernel exposes glsl, buffers, push_constants, precompiled?",
+            raw_scale.is_a?(GPU::RawKernel) &&
+            raw_scale.glsl == raw_scale_src &&
+            raw_scale.buffers == 2 &&
+            raw_scale.push_constants == 8 &&
+            raw_scale.precompiled? == false)
+
+# Non-multiple of 256 workgroup size (1000 elements -> 4 workgroups).
+raw_in = GPU::SFloat.new(1000).seq
+raw_out = GPU::SFloat.new(1000).fill(-1.0)
+GPU.sync
+raw_ret = raw_scale.call(raw_in, raw_out, groups: (raw_in.size + 255) / 256,
+                         push: [raw_in.size, 2.5].pack("Ve"))
+assert_true("RawKernel#call returns nil and joins deferred batch",
+            raw_ret.nil? && GPU.pending == 1)
+assert_near("RawKernel 1D dispatch with push constants over 1000 elements (tail guard)",
+            1000.0 * (999.0 * 2.5 / 2.0 + 1.0), raw_out.sum, 1.0)
+assert_true("RawKernel dispatch is labeled \"raw\" in GPU.profile",
+            dispatches { raw_scale.call(raw_in, raw_out, groups: 4, push: [1000, 1.0].pack("Ve")); raw_out.to_a } == ["raw"])
+
+# GPU.raw_kernel helper, multiple inputs and multiple outputs in one dispatch.
+raw_multi_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 64) in;
+  layout(set = 0, binding = 0) buffer BufA { float a[]; };
+  layout(set = 0, binding = 1) buffer BufB { float b[]; };
+  layout(set = 0, binding = 2) buffer BufSum { float s[]; };
+  layout(set = 0, binding = 3) buffer BufDiff { float d[]; };
+  layout(push_constant) uniform PC { uint n; } pc;
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      if (idx >= pc.n) { return; }
+      s[idx] = a[idx] + b[idx];
+      d[idx] = a[idx] - b[idx];
+  }
+GLSL
+raw_multi = GPU.raw_kernel(raw_multi_src, buffers: 4, push_constants: 4)
+ma = GPU::SFloat[10, 20, 30, 40]
+mb = GPU::SFloat[1, 2, 3, 4]
+ms = GPU::SFloat.new(4).fill(0)
+md = GPU::SFloat.new(4).fill(0)
+raw_multi.call(ma, mb, ms, md, groups: 1, push: [4].pack("V"))
+assert_ary("RawKernel multi-output sum", [11.0, 22.0, 33.0, 44.0], ms.to_a)
+assert_ary("RawKernel multi-output diff", [9.0, 18.0, 27.0, 36.0], md.to_a)
+
+# Neighbor stencil (something the tracer cannot express) with no push constants? Use push constants for n.
+raw_stencil_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 64) in;
+  layout(set = 0, binding = 0) buffer InBuf { float src[]; };
+  layout(set = 0, binding = 1) buffer OutBuf { float dst[]; };
+  layout(push_constant) uniform PC { uint n; } pc;
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      if (idx >= pc.n) { return; }
+      float lo = idx > 0u ? src[idx - 1u] : src[idx];
+      float hi = idx + 1u < pc.n ? src[idx + 1u] : src[idx];
+      dst[idx] = lo + src[idx] + hi;
+  }
+GLSL
+raw_stencil = GPU::RawKernel.new(raw_stencil_src, buffers: 2, push_constants: 4)
+st_in = GPU::SFloat[1, 2, 4, 8, 16]
+st_out = GPU::SFloat.new(5).fill(0)
+raw_stencil.call(st_in, st_out, groups: 1, push: [5].pack("V"))
+assert_ary("RawKernel 3-tap neighbor stencil", [4.0, 7.0, 14.0, 28.0, 40.0], st_out.to_a)
+
+# Single buffer, in-place mutation, no push constants.
+raw_inplace_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 4) in;
+  layout(set = 0, binding = 0) buffer Data { int d[]; };
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      d[idx] = d[idx] * 10 + int(idx);
+  }
+GLSL
+raw_inplace = GPU::RawKernel.new(raw_inplace_src, buffers: 1)
+assert_true("RawKernel push_constants defaults to 0", raw_inplace.push_constants == 0)
+ri = GPU::Int32[1, 2, 3, 4]
+raw_inplace.call(ri, groups: 1)
+assert_true("RawKernel single-buffer in-place Int32", ri.to_a == [10, 21, 32, 43], ri.to_a.inspect)
+raw_inplace.call(ri, groups: [1], push: "")
+assert_true("RawKernel accepts empty push String when push_constants is 0",
+            ri.to_a == [100, 211, 322, 433], ri.to_a.inspect)
+
+# GPU::SComplex buffer is accepted (float32 interleaved real/imag pairs).
+raw_cplx_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 4) in;
+  layout(set = 0, binding = 0) buffer Buf { float v[]; };
+  layout(set = 0, binding = 1) buffer Out { float o[]; };
+  layout(push_constant) uniform PC { uint n; } pc;
+  void main() {
+      uint idx = gl_GlobalInvocationID.x;
+      if (idx >= pc.n) { return; }
+      float re = v[idx * 2u] * 2.0;
+      float im = v[idx * 2u + 1u] * -1.0;
+      v[idx * 2u] = re;
+      v[idx * 2u + 1u] = im;
+      o[idx * 2u] = re;
+      o[idx * 2u + 1u] = im;
+  }
+GLSL
+rc = GPU::SFloat[1, 2, 3, 4].rfft
+rc_before_re = rc.real.to_a
+rc_before_mag = rc.magnitude.to_a
+rc_copy = GPU::SFloat.new(rc.size * 2).fill(0.0)
+GPU::RawKernel.new(raw_cplx_src, buffers: 2, push_constants: 4)
+  .call(rc, rc_copy, groups: 1, push: [rc.size].pack("V"))
+assert_ary("RawKernel accepts GPU::SComplex (real part)",
+           rc_before_re.map { |v| v * 2.0 }, rc.real.to_a)
+assert_ary("RawKernel accepts GPU::SComplex (interleaved output matches scaled real/imag)",
+           rc_before_re.map { |v| v * 2.0 },
+           (0...rc.size).map { |i| rc_copy.to_a[i * 2] })
+assert_ary("RawKernel accepts GPU::SComplex (magnitude of flipped/scaled pairs)",
+           rc_before_mag.each_with_index.map { |m, i|
+             re0 = rc_before_re[i]
+             im0_sq = [m * m - re0 * re0, 0.0].max
+             Math.sqrt(4.0 * re0 * re0 + im0_sq)
+           },
+           rc.magnitude.to_a)
+
+# 2D dispatch with non-multiple-of-workgroup dimensions.
+raw_2d_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 8, local_size_y = 4) in;
+  layout(set = 0, binding = 0) buffer Out { float out2d[]; };
+  layout(push_constant) uniform PC { uint h; uint w; } pc;
+  void main() {
+      uint x = gl_GlobalInvocationID.x;
+      uint y = gl_GlobalInvocationID.y;
+      if (x >= pc.w || y >= pc.h) { return; }
+      out2d[y * pc.w + x] = float(y * 100u + x);
+  }
+GLSL
+h2 = 11
+w2 = 13
+out2d = GPU::SFloat.new(h2, w2).fill(-1.0)
+GPU::RawKernel.new(raw_2d_src, buffers: 1, push_constants: 8)
+  .call(out2d, groups: [(w2 + 7) / 8, (h2 + 3) / 4], push: [h2, w2].pack("VV"))
+want2d = (0...h2).map { |y| (0...w2).map { |x| (y * 100 + x).to_f } }
+assert_ary("RawKernel 2D dispatch over [11, 13]", want2d.flatten, out2d.to_a.flatten)
+
+# 3D dispatch.
+raw_3d_src = <<~GLSL
+  #version 450
+  layout(local_size_x = 2, local_size_y = 2, local_size_z = 2) in;
+  layout(set = 0, binding = 0) buffer Out { int out3d[]; };
+  void main() {
+      uint x = gl_GlobalInvocationID.x;
+      uint y = gl_GlobalInvocationID.y;
+      uint z = gl_GlobalInvocationID.z;
+      out3d[(z * 4u + y) * 4u + x] = int(z * 100u + y * 10u + x);
+  }
+GLSL
+out3d = GPU::Int32.new(4, 4, 4).fill(-1)
+GPU::RawKernel.new(raw_3d_src, buffers: 1).call(out3d, groups: [2, 2, 2])
+want3d = (0...4).map { |z| (0...4).map { |y| (0...4).map { |x| z * 100 + y * 10 + x } } }
+assert_true("RawKernel 3D dispatch over [4, 4, 4]", out3d.to_a == want3d, out3d.to_a.inspect)
+
+# Zero in any group dimension is a validated no-op (not turned into 1 in y or z).
+sentinel = GPU::Int32[7, 8, 9, 10]
+GPU.sync
+raw_inplace.call(sentinel, groups: 0)
+raw_inplace.call(sentinel, groups: [1, 0])
+raw_inplace.call(sentinel, groups: [1, 1, 0])
+assert_true("RawKernel zero workgroup count queues nothing and leaves buffer intact",
+            GPU.pending == 0 && sentinel.to_a == [7, 8, 9, 10],
+            "pending=#{GPU.pending}, data=#{sentinel.to_a.inspect}")
+
+# Compile errors and invalid construction arguments.
+assert_raise("RawKernel invalid GLSL -> GPU::CompileError", GPU::CompileError) do
+  GPU::RawKernel.new("not valid glsl", buffers: 1)
+end
+assert_raise("RawKernel invalid GLSL is a GPU::Error", GPU::Error) do
+  GPU::RawKernel.new("#version 450\nvoid main() { bogus; }\n", buffers: 1)
+end
+assert_raise("RawKernel missing buffers: -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src)
+end
+assert_raise("RawKernel buffers: 0 -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 0)
+end
+assert_raise("RawKernel buffers: -1 -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: -1)
+end
+assert_raise("RawKernel buffers: exceeding device limit -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 100_000_000)
+end
+assert_raise("RawKernel buffers: Float -> TypeError", TypeError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1.5)
+end
+assert_raise("RawKernel push_constants: negative -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1, push_constants: -4)
+end
+assert_raise("RawKernel push_constants: not multiple of 4 -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1, push_constants: 6)
+end
+assert_raise("RawKernel push_constants: exceeding device limit -> ArgumentError", ArgumentError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1, push_constants: 1_048_576)
+end
+assert_raise("RawKernel push_constants: Float -> TypeError", TypeError) do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1, push_constants: 4.0)
+end
+assert_raise("RawKernel non-String source -> TypeError", TypeError) do
+  GPU::RawKernel.new(123, buffers: 1)
+end
+
+# Invalid call arguments.
+assert_raise("RawKernel#call missing groups: -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri)
+end
+assert_raise("RawKernel#call wrong buffer count -> ArgumentError", ArgumentError) do
+  raw_scale.call(raw_in, groups: 1, push: [4, 1.0].pack("Ve"))
+end
+assert_raise("RawKernel#call non-GPU::NArray -> TypeError", TypeError) do
+  raw_inplace.call([1, 2, 3, 4], groups: 1)
+end
+assert_raise("RawKernel#call groups: [] -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: [])
+end
+assert_raise("RawKernel#call groups: 4 elements -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: [1, 1, 1, 1])
+end
+assert_raise("RawKernel#call groups: negative -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: -1)
+end
+assert_raise("RawKernel#call groups: negative y -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: [1, -1])
+end
+assert_raise("RawKernel#call groups: Float -> TypeError", TypeError) do
+  raw_inplace.call(ri, groups: 1.5)
+end
+assert_raise("RawKernel#call groups: Float element -> TypeError", TypeError) do
+  raw_inplace.call(ri, groups: [1, 1.5])
+end
+assert_raise("RawKernel#call groups: String -> TypeError", TypeError) do
+  raw_inplace.call(ri, groups: "1")
+end
+assert_raise("RawKernel#call groups: > UINT32_MAX -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: 2**32)
+end
+assert_raise("RawKernel#call push: unexpected when push_constants is 0 -> ArgumentError", ArgumentError) do
+  raw_inplace.call(ri, groups: 1, push: [1].pack("V"))
+end
+assert_raise("RawKernel#call push: missing when push_constants > 0 -> ArgumentError", ArgumentError) do
+  raw_scale.call(raw_in, raw_out, groups: 1)
+end
+assert_raise("RawKernel#call push: wrong byte size -> ArgumentError", ArgumentError) do
+  raw_scale.call(raw_in, raw_out, groups: 1, push: [1].pack("V"))
+end
+assert_raise("RawKernel#call push: non-String -> TypeError", TypeError) do
+  raw_scale.call(raw_in, raw_out, groups: 1, push: 123)
+end
+assert_raise("RawKernel.allocate.call -> TypeError", TypeError) do
+  GPU::RawKernel.allocate.call(ri, groups: 1)
+end
+
+# Strict AOT mode refuses unprecompiled raw shaders.
+saved_aot_mode = GPU::Kernel.aot_mode
+raw_aot_misses = GPU::Kernel.aot_misses
+GPU::Kernel.aot_mode = :strict
+assert_raise_with("strict: unprecompiled RawKernel is refused", GPU::CompileError, "GPU_KERNEL_AOT=strict") do
+  GPU::RawKernel.new(raw_inplace_src, buffers: 1)
+end
+assert_true("strict: RawKernel miss was counted", GPU::Kernel.aot_misses == raw_aot_misses + 1)
+GPU::Kernel.aot_mode = saved_aot_mode
+
+# GC / cleanup while a dispatch is still pending in the deferred batch.
+gc_out = GPU::SFloat.new(16).fill(0.0)
+gc_in = GPU::SFloat.new(16).seq
+GPU.sync
+(lambda do
+  tmp_raw = GPU::RawKernel.new(raw_scale_src, buffers: 2, push_constants: 8)
+  tmp_raw.call(gc_in, gc_out, groups: 1, push: [16, 3.0].pack("Ve"))
+end).call
+GC.start if Object.const_defined?(:GC)
+assert_ary("RawKernel collected while dispatch is pending still executes correctly",
+           (0...16).map { |i| i * 3.0 + 1.0 }, gc_out.to_a)
+
+# Repeated create/drop triggers cleanup without error.
+5.times do |k|
+  src = <<~GLSL
+    #version 450
+    layout(local_size_x = 4) in;
+    layout(set = 0, binding = 0) buffer Buf { int d[]; };
+    void main() { d[gl_GlobalInvocationID.x] = #{k + 1}; }
+  GLSL
+  rk = GPU::RawKernel.new(src, buffers: 1)
+  buf = GPU::Int32.new(4).fill(0)
+  rk.call(buf, groups: 1)
+  buf.to_a
+end
+GC.start if Object.const_defined?(:GC)
+ok("RawKernel repeated compile/dispatch/GC cleanup")
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

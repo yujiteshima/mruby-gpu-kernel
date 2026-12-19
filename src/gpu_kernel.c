@@ -51,10 +51,18 @@ static const struct mrb_data_type gpu_kernel_type = {
   "GPU::Kernel", kernel_free
 };
 
+static const struct mrb_data_type gpu_raw_kernel_type = {
+  "GPU::RawKernel", kernel_free
+};
+
 /* The core's kernel of a GPU::Kernel. Raises TypeError for anything else,
  * and for a GPU::Kernel that GPU::Kernel.compile did not make. */
 static gpu_kernel *kernel_get(mrb_state *mrb, mrb_value obj) {
   return (gpu_kernel *)mrb_data_get_ptr(mrb, obj, &gpu_kernel_type);
+}
+
+static gpu_kernel *raw_kernel_get(mrb_state *mrb, mrb_value obj) {
+  return (gpu_kernel *)mrb_data_get_ptr(mrb, obj, &gpu_raw_kernel_type);
 }
 
 /* Raise what a failed compile reports. A compile error carries
@@ -429,6 +437,128 @@ static mrb_value kernel_s_float_literal(mrb_state *mrb, mrb_value self) {
   return mrb_str_new(mrb, text, (size_t)length);
 }
 
+/* ---- GPU::RawKernel ----
+ *
+ * Hand-written GLSL compute shaders dispatched directly on GPU::NArray
+ * buffers. For trusted code only. */
+
+/* GPU::RawKernel.compile(glsl, buffers, push_constants = 0) -> GPU::RawKernel */
+static mrb_value raw_kernel_s_compile(mrb_state *mrb, mrb_value self) {
+  const char *src;
+  mrb_int src_len;
+  mrb_value buffers_v, push_v = mrb_fixnum_value(0);
+  mrb_get_args(mrb, "so|o", &src, &src_len, &buffers_v, &push_v);
+  if (!mrb_integer_p(buffers_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "buffers: expects an Integer, got %s",
+               mrb_obj_classname(mrb, buffers_v));
+  }
+  if (!mrb_integer_p(push_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "push_constants: expects an Integer, got %s",
+               mrb_obj_classname(mrb, push_v));
+  }
+  /* The object first: nothing can fail between the core's return and its
+   * owning the kernel. */
+  struct RData *obj = mrb_data_object_alloc(mrb, mrb_class_ptr(self), NULL, NULL);
+  gpu_kernel *k = gpu_kn_compile_raw(src, (size_t)src_len,
+                                     (int64_t)mrb_integer(buffers_v),
+                                     (int64_t)mrb_integer(push_v));
+  if (!k) raise_compile_failure(mrb);
+  obj->data = k;
+  obj->type = &gpu_raw_kernel_type;
+  mrb_value raw = mrb_obj_value(obj);
+  mrb_iv_set(mrb, raw, mrb_intern_lit(mrb, "@glsl"), mrb_str_new(mrb, src, src_len));
+  return raw;
+}
+
+static mrb_value raw_kernel_glsl(mrb_state *mrb, mrb_value self) {
+  raw_kernel_get(mrb, self);
+  return mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@glsl"));
+}
+
+static mrb_value raw_kernel_buffers(mrb_state *mrb, mrb_value self) {
+  return mrb_int_value(mrb, (mrb_int)gpu_kn_inputs(raw_kernel_get(mrb, self)));
+}
+
+static mrb_value raw_kernel_push_constants(mrb_state *mrb, mrb_value self) {
+  return mrb_int_value(mrb, (mrb_int)gpu_kn_push_constant_size(raw_kernel_get(mrb, self)));
+}
+
+static mrb_value raw_kernel_precompiled_p(mrb_state *mrb, mrb_value self) {
+  return mrb_bool_value(gpu_kn_precompiled(raw_kernel_get(mrb, self)) != 0);
+}
+
+/* raw._call(args_array, groups, push) -> nil.
+ *
+ * Does not create any buffers, so the runtime's GC hook is not triggered
+ * during the call; args_array remains on the VM stack throughout. */
+static mrb_value raw_kernel_call(mrb_state *mrb, mrb_value self) {
+  mrb_value args_v, groups_v, push_v;
+  mrb_get_args(mrb, "Aoo", &args_v, &groups_v, &push_v);
+
+  gpu_kernel *k = raw_kernel_get(mrb, self);
+  const mrb_int argc = RARRAY_LEN(args_v);
+  if (gpu_kn_raw_check_call(k, (int64_t)argc) != 0) gpu_mrb_raise_last(mrb);
+
+  int64_t g[3] = { 0, 1, 1 };
+  if (mrb_integer_p(groups_v)) {
+    g[0] = (int64_t)mrb_integer(groups_v);
+  } else if (mrb_array_p(groups_v)) {
+    const mrb_int n = RARRAY_LEN(groups_v);
+    if (n < 1 || n > 3) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+                 "groups: takes 1 to 3 workgroup counts, got %i", n);
+    }
+    for (mrb_int i = 0; i < n; i++) {
+      mrb_value e = RARRAY_PTR(groups_v)[i];
+      if (!mrb_integer_p(e)) {
+        mrb_raisef(mrb, E_TYPE_ERROR,
+                   "groups: elements must be Integers, got %s at index %i",
+                   mrb_obj_classname(mrb, e), i);
+      }
+      g[i] = (int64_t)mrb_integer(e);
+    }
+  } else {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+               "groups: expects an Integer or Array of 1 to 3 Integers, got %s",
+               mrb_obj_classname(mrb, groups_v));
+  }
+
+  const void *push_data = NULL;
+  size_t push_size = 0;
+  if (!mrb_nil_p(push_v)) {
+    if (!mrb_string_p(push_v)) {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+                 "push: expects a String of packed bytes or nil, got %s",
+                 mrb_obj_classname(mrb, push_v));
+    }
+    push_data = RSTRING_PTR(push_v);
+    push_size = (size_t)RSTRING_LEN(push_v);
+  }
+
+  /* Validate every argument before touching the core's buffer list. */
+  for (mrb_int i = 0; i < argc; i++) {
+    mrb_value arg = RARRAY_PTR(args_v)[i];
+    if (!gpu_rt_buffer_check(mrb, arg)) {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+                 "GPU::RawKernel#call expects a GPU::NArray, got %s as argument %i",
+                 mrb_obj_classname(mrb, arg), i + 1);
+    }
+  }
+
+  gpu_kn_raw_args_reset();
+  for (mrb_int i = 0; i < argc; i++) {
+    gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, RARRAY_PTR(args_v)[i]);
+    if (gpu_kn_raw_args_add_buffer(buf) != 0) {
+      gpu_kn_raw_args_reset();
+      gpu_mrb_raise_last(mrb);
+    }
+  }
+  if (gpu_kn_raw_call(k, g[0], g[1], g[2], push_data, push_size) != 0) {
+    gpu_mrb_raise_last(mrb);
+  }
+  return mrb_nil_value();
+}
+
 void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   /* Written against version 0.1 of the runtime's C API, and against the
    * runtime's core whose copy is src/core/gpu_core.h. A failure here is
@@ -470,6 +600,17 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, fused, "call", fused_call, MRB_ARGS_ANY());
   mrb_define_method(mrb, fused, "signature", fused_signature, MRB_ARGS_ANY());
   mrb_define_method(mrb, fused, "signature_for", fused_signature_for, MRB_ARGS_ANY());
+
+  /* Hand-written GLSL compute shaders (for trusted code only). Keyword
+   * wrappers .new, #call and GPU.raw_kernel are in mrblib/gpu_kernel.rb. */
+  struct RClass *raw = mrb_define_class_under(mrb, gpu, "RawKernel", mrb->object_class);
+  MRB_SET_INSTANCE_TT(raw, MRB_TT_CDATA);
+  mrb_define_class_method(mrb, raw, "compile", raw_kernel_s_compile, MRB_ARGS_ARG(2, 1));
+  mrb_define_method(mrb, raw, "glsl", raw_kernel_glsl, MRB_ARGS_NONE());
+  mrb_define_method(mrb, raw, "buffers", raw_kernel_buffers, MRB_ARGS_NONE());
+  mrb_define_method(mrb, raw, "push_constants", raw_kernel_push_constants, MRB_ARGS_NONE());
+  mrb_define_method(mrb, raw, "precompiled?", raw_kernel_precompiled_p, MRB_ARGS_NONE());
+  mrb_define_private_method(mrb, raw, "_call", raw_kernel_call, MRB_ARGS_REQ(3));
 }
 
 void mrb_mruby_gpu_kernel_gem_final(mrb_state *mrb) {
