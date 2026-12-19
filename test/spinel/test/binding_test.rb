@@ -126,3 +126,32 @@ buffers = GPU.memory[:buffers]
 drop_kernels(sources, a)
 GC.start
 puts "arrays alive after the results of 40 calls were dropped, beyond those before: #{GPU.memory[:buffers] - buffers}"
+
+def raw_source(tag)
+  "#version 450\n" \
+  "layout(local_size_x = 1) in;\n" \
+  "layout(set = 0, binding = 0) buffer B0 { float x[]; };\n" \
+  "void main() { x[0] = #{tag}.0; }\n"
+end
+
+def hold_raw(src, before)
+  rk = GPU::RawKernel.wrap(GPU::RawKernel, GPU::KNative.gpu_kn_compile_raw(src, src.bytesize, 1, 0), src)
+  puts GPU::KNative.gpu_kn_raw(rk.handle)
+  puts GPU::KNative.gpu_kn_outputs(rk.handle)
+  puts GPU::KNative.gpu_kn_push_constant_size(rk.handle)
+  puts GPU::KNative.gpu_kn_has_axis(rk.handle)
+  puts error_of { rk.adopt(rk.handle) }
+  puts error_of { rk.dup.handle }
+  puts "raw pipeline held: #{pipelines - before}"
+  nil
+end
+
+puts "== raw kernel handle and finalizer"
+puts GPU::KNative.gpu_kn_max_storage_buffers >= 4
+puts GPU::KNative.gpu_kn_raw_check_call(k.handle, 1)
+puts error_of { GPU.raise_last }
+GC.start
+raw_before = pipelines
+hold_raw(raw_source(77), raw_before)
+GC.start
+puts "raw pipeline after drop: #{pipelines - raw_before}"

@@ -852,10 +852,13 @@ executable. This repository is a spin package as well as an mrbgem: `spin.toml` 
 the package `gpu_kernel`, and `require "gpu_kernel"` loads [`gpu_kernel.rb`](gpu_kernel.rb),
 the binding for Spinel. It declares the core's functions with `ffi_func`, in
 `GPU::KNative`, and defines over them what the binding for mruby defines in C:
-`GPU::Kernel.compile` and the other class methods, `GPU::Kernel#call`, and
-`GPU::Fused#call`, `#signature` and `#signature_for`, with the same checks and the same
-messages. Then it loads `mrblib/gpu_kernel.rb`, the Ruby that both forms share: the tracer,
-`GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`. spin compiles the core, `src/core/`, and
+`GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`,
+`.max_storage_buffers`, and the other class methods, `GPU::Kernel#call`, `#axis`,
+`#outputs`, `#out_dtypes`, `GPU::Fused#call`, `#signature` and `#signature_for`, and
+`GPU::RawKernel` (`.compile`, `#glsl`, `#buffers`, `#push_constants`, `#precompiled?`,
+`#_call`), with the same checks and the same messages. Then it loads `mrblib/gpu_kernel.rb`,
+the Ruby that both forms share: the tracer, `GPU.kernel`, `GPU.fuse`, `GPU.raw_kernel`,
+`map`, `map2`, `sum`, `dot`. spin compiles the core, `src/core/`, and
 never the binding for mruby. The design is mruby-gpu-runtime's
 [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md).
 
@@ -876,8 +879,8 @@ What each form has:
 
 | | mruby | Spinel |
 |---|---|---|
-| `GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`, `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
-| `GPU::Kernel.compile`, `#call`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
+| `GPU.kernel` (1+ inputs, 1+ outputs, `axis:`), `GPU.fuse` (1+ outputs), `GPU.raw_kernel` / `GPU::RawKernel`, `map`, `map2`, `sum` (with or without `axis:`), `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
+| `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`, `.max_storage_buffers`, `#call`, `#axis`, `#outputs`, `#out_dtypes`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
 | A table of kernels compiled when the program is built | `GPU_KERNEL_PRECOMPILE`, or `GPU_KERNEL_TABLE` ([above](#compiling-kernels-when-the-program-is-built)) | The table's C in the application's own package (below) |
 | The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, source)`, `#handle` |
 

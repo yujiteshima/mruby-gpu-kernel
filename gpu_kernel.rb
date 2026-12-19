@@ -45,37 +45,63 @@ module GPU
     ffi_const :GPU_KN_REDUCE_SUM,  1
     ffi_const :GPU_KN_REDUCE_MIN,  2
     ffi_const :GPU_KN_REDUCE_MAX,  3
-    ffi_func :gpu_kn_compile,         [:str, :size_t, :int64, :int64, :int64, :int64, :int64], :ptr
-    ffi_func :gpu_kn_compile_fused,   [:str, :size_t, :int64, :int64, :int64], :ptr
-    ffi_func :gpu_kn_compile_message, [], :str
-    ffi_func :gpu_kn_release,         [:ptr], :void
-    ffi_func :gpu_kn_inputs,          [:ptr], :long
-    ffi_func :gpu_kn_reduce,          [:ptr], :long
-    ffi_func :gpu_kn_out_dtype,       [:ptr], :long
-    ffi_func :gpu_kn_precompiled,     [:ptr], :long
+    ffi_func :gpu_kn_max_storage_buffers, [], :int64
+    ffi_func :gpu_kn_compile,             [:str, :size_t, :int64, :int64, :int64, :int64, :int64], :ptr
+    ffi_func :gpu_kn_compile_fused,       [:str, :size_t, :int64, :int64, :int64], :ptr
+    ffi_func :gpu_kn_compile_raw,         [:str, :size_t, :int64, :int64], :ptr
+    ffi_func :gpu_kn_dtypes_reset,        [], :void
+    ffi_func :gpu_kn_dtypes_add_in,       [:int64], :long
+    ffi_func :gpu_kn_dtypes_add_out,      [:int64], :long
+    ffi_func :gpu_kn_compile_ex,          [:str, :size_t, :int64, :int64], :ptr
+    ffi_func :gpu_kn_compile_axis_ex,     [:str, :size_t, :int64, :int64, :int64], :ptr
+    ffi_func :gpu_kn_compile_fused_ex,    [:str, :size_t, :int64, :int64], :ptr
+    ffi_func :gpu_kn_compile_message,     [], :str
+    ffi_func :gpu_kn_release,             [:ptr], :void
+    ffi_func :gpu_kn_inputs,              [:ptr], :long
+    ffi_func :gpu_kn_outputs,             [:ptr], :long
+    ffi_func :gpu_kn_reduce,              [:ptr], :long
+    ffi_func :gpu_kn_has_axis,            [:ptr], :long
+    ffi_func :gpu_kn_axis,                [:ptr], :int64
+    ffi_func :gpu_kn_raw,                 [:ptr], :long
+    ffi_func :gpu_kn_out_dtype,           [:ptr], :long
+    ffi_func :gpu_kn_out_dtype_at,        [:ptr, :long], :long
+    ffi_func :gpu_kn_push_constant_size,  [:ptr], :long
+    ffi_func :gpu_kn_precompiled,         [:ptr], :long
 
-    # GPU::Kernel#call. The arrays are the first and the second; the second
-    # is nil (NULL) for a kernel of one input.
-    ffi_func :gpu_kn_check_call,    [:ptr, :int64], :long
-    ffi_func :gpu_kn_check_arrays,  [:ptr, :ptr, :ptr], :long
-    ffi_func :gpu_kn_check_variant, [:ptr, :int64, :ptr, :ptr], :long
-    ffi_func :gpu_kn_call,          [:ptr, :ptr, :ptr], :ptr
+    # GPU::Kernel#call. The single/pair calls take the first and second arrays
+    # (the second is nil (NULL) for one input); the _ex calls use a staged list
+    # for arbitrary inputs, outputs and axis reductions.
+    ffi_func :gpu_kn_check_call,          [:ptr, :int64], :long
+    ffi_func :gpu_kn_check_arrays,        [:ptr, :ptr, :ptr], :long
+    ffi_func :gpu_kn_check_variant,       [:ptr, :int64, :ptr, :ptr], :long
+    ffi_func :gpu_kn_call,                [:ptr, :ptr, :ptr], :ptr
     # The result is written to the last pointer, an IO::Buffer of 8 bytes.
-    ffi_func :gpu_kn_call_reduce,   [:ptr, :ptr, :ptr, :ptr], :long
+    ffi_func :gpu_kn_call_reduce,         [:ptr, :ptr, :ptr, :ptr], :long
+    ffi_func :gpu_kn_call_args_reset,     [], :void
+    ffi_func :gpu_kn_call_args_add,       [:ptr], :long
+    ffi_func :gpu_kn_call_check_arrays,   [:ptr], :long
+    ffi_func :gpu_kn_call_check_axis,     [:ptr], :long
+    ffi_func :gpu_kn_call_check_variant,  [:ptr, :int64, :int64], :long
+    ffi_func :gpu_kn_call_ex,             [:ptr], :long
+    ffi_func :gpu_kn_call_reduce_ex,      [:ptr, :ptr], :long
+    ffi_func :gpu_kn_take_output,         [:long], :ptr
+    ffi_func :gpu_kn_outputs_reset,       [], :void
 
     # GPU::Fused#call: the arguments are given one by one, then planned.
     ffi_const :GPU_KN_FUSE_MAX_ARGS, 16
     ffi_const :GPU_KN_FUSE_MAX_DIMS, 4
-    ffi_func :gpu_kn_fuse_check_arity,  [:int64, :int64], :long
-    ffi_func :gpu_kn_args_reset,        [], :void
-    ffi_func :gpu_kn_args_add_array,    [:ptr], :long
-    ffi_func :gpu_kn_args_add_int,      [:int64], :long
-    ffi_func :gpu_kn_args_add_float,    [:double], :long
-    ffi_func :gpu_kn_args_add_shape,    [:int64, :int64, :int64, :int64, :int64, :int64], :long
-    ffi_func :gpu_kn_fuse_plan,         [:long], :long
-    ffi_func :gpu_kn_fuse_signature,    [], :str
-    ffi_func :gpu_kn_fuse_check_device, [], :long
-    ffi_func :gpu_kn_fuse_call,         [:ptr], :ptr
+    ffi_func :gpu_kn_fuse_check_arity,     [:int64, :int64], :long
+    ffi_func :gpu_kn_args_reset,           [], :void
+    ffi_func :gpu_kn_args_add_array,       [:ptr], :long
+    ffi_func :gpu_kn_args_add_int,         [:int64], :long
+    ffi_func :gpu_kn_args_add_float,       [:double], :long
+    ffi_func :gpu_kn_args_add_shape,       [:int64, :int64, :int64, :int64, :int64, :int64], :long
+    ffi_func :gpu_kn_fuse_plan,            [:long], :long
+    ffi_func :gpu_kn_fuse_signature,       [], :str
+    ffi_func :gpu_kn_fuse_check_device,    [], :long
+    ffi_func :gpu_kn_fuse_check_device_ex, [:int64], :long
+    ffi_func :gpu_kn_fuse_call,            [:ptr], :ptr
+    ffi_func :gpu_kn_fuse_call_ex,         [:ptr], :long
 
     # Float literals, in a buffer of the core's (gpu_kn_float_text).
     ffi_func :gpu_kn_float_text, [:double], :str
@@ -88,6 +114,12 @@ module GPU
     ffi_func :gpu_kn_aot_mode,        [], :long
     ffi_func :gpu_kn_aot_set_mode,    [:str], :long
     ffi_func :gpu_kn_aot_bad_setting, [], :str
+
+    # Raw GLSL compute shaders (GPU::RawKernel).
+    ffi_func :gpu_kn_raw_args_reset,      [], :void
+    ffi_func :gpu_kn_raw_args_add_buffer, [:ptr], :long
+    ffi_func :gpu_kn_raw_check_call,      [:ptr, :int64], :long
+    ffi_func :gpu_kn_raw_call,            [:ptr, :int64, :int64, :int64, :str, :size_t], :long
   end
 
   # The core checks that the runtime's core is the version of its copy of
@@ -126,6 +158,88 @@ module GPU
       handle = GPU::KNative.gpu_kn_compile_fused(source, source.bytesize, a, w, o)
       Kernel.raise_compile_failure if handle == nil
       Kernel.wrap(self, handle, source)
+    end
+
+    # GPU::Kernel.compile_ex(glsl_source, in_dtypes, out_dtypes,
+    #                        reduce_code = 0, shape = 0) -> GPU::Kernel
+    def self.compile_ex(glsl, in_dtypes, out_dtypes, reduce = 0, shape = 0)
+      source = Kernel.string_arg(glsl)
+      in_d = Kernel.array_arg(in_dtypes)
+      out_d = Kernel.array_arg(out_dtypes)
+      r = NArray.integer_arg(reduce)
+      s = NArray.integer_arg(shape)
+      GPU::KNative.gpu_kn_dtypes_reset
+      Kernel.stage_dtype_array(in_d, false, "compile_ex in_dtypes")
+      Kernel.stage_dtype_array(out_d, true, "compile_ex out_dtypes")
+      handle = GPU::KNative.gpu_kn_compile_ex(source, source.bytesize, r, s)
+      Kernel.raise_compile_failure if handle == nil
+      Kernel.wrap(self, handle, source)
+    end
+
+    # GPU::Kernel.compile_axis_ex(glsl_source, in_dtypes, reduce_code, axis,
+    #                             shape = 0) -> GPU::Kernel
+    def self.compile_axis_ex(glsl, in_dtypes, reduce, axis, shape = 0)
+      source = Kernel.string_arg(glsl)
+      in_d = Kernel.array_arg(in_dtypes)
+      r = NArray.integer_arg(reduce)
+      a = NArray.integer_arg(axis)
+      s = NArray.integer_arg(shape)
+      GPU::KNative.gpu_kn_dtypes_reset
+      Kernel.stage_dtype_array(in_d, false, "compile_axis_ex in_dtypes")
+      if GPU::KNative.gpu_kn_dtypes_add_out(GPU::Native::GPU_CORE_DTYPE_FLOAT32) != 0
+        GPU::KNative.gpu_kn_dtypes_reset
+        GPU.raise_last
+      end
+      handle = GPU::KNative.gpu_kn_compile_axis_ex(source, source.bytesize, r, a, s)
+      Kernel.raise_compile_failure if handle == nil
+      Kernel.wrap(self, handle, source)
+    end
+
+    # GPU::Kernel.compile_fused_ex(glsl_source, arrays, words, out_dtypes) ->
+    # GPU::Kernel, for multi-output GPU::Fused#specialize.
+    def self.compile_fused_ex(glsl, arrays, words, out_dtypes)
+      source = Kernel.string_arg(glsl)
+      a = NArray.integer_arg(arrays)
+      w = NArray.integer_arg(words)
+      out_d = Kernel.array_arg(out_dtypes)
+      GPU::KNative.gpu_kn_dtypes_reset
+      Kernel.stage_dtype_array(out_d, true, "compile_fused_ex out_dtypes")
+      handle = GPU::KNative.gpu_kn_compile_fused_ex(source, source.bytesize, a, w)
+      Kernel.raise_compile_failure if handle == nil
+      Kernel.wrap(self, handle, source)
+    end
+
+    # GPU::Kernel.max_storage_buffers -> Integer (starts device if needed).
+    def self.max_storage_buffers
+      limit = GPU::KNative.gpu_kn_max_storage_buffers
+      GPU.raise_last if limit < 0
+      limit
+    end
+
+    # Stage an Array of integer dtype codes into the core's dtype list.
+    def self.stage_dtype_array(ary, is_output, label)
+      unless ary.is_a?(Array)
+        GPU::KNative.gpu_kn_dtypes_reset
+        raise TypeError, "#{label} expects an Array of dtype codes, got #{ary.class}"
+      end
+      i = 0
+      while i < ary.size
+        e = ary[i]
+        unless e.is_a?(Integer)
+          GPU::KNative.gpu_kn_dtypes_reset
+          raise TypeError, "#{label} expects Integer dtype codes, got #{e.class}"
+        end
+        unless NArray.int64?(e)
+          GPU::KNative.gpu_kn_dtypes_reset
+          raise RangeError, "integer out of range"
+        end
+        rc = is_output ? GPU::KNative.gpu_kn_dtypes_add_out(e) : GPU::KNative.gpu_kn_dtypes_add_in(e)
+        if rc != 0
+          GPU::KNative.gpu_kn_dtypes_reset
+          GPU.raise_last
+        end
+        i += 1
+      end
     end
 
     # The kernel that the core made, as an object of `klass`, with its source
@@ -169,11 +283,39 @@ module GPU
       @handle
     end
 
-    # kernel.call(a [, b]) -> GPU::NArray for an element-wise kernel, or the
-    # reduced Float for a reduction.
+    # kernel.axis -> Integer or nil (for axis reduction kernels).
+    def axis
+      k = handle
+      return GPU::KNative.gpu_kn_axis(k) if GPU::KNative.gpu_kn_has_axis(k) != 0
+      nil
+    end
+
+    # kernel.outputs -> Integer (number of output arrays).
+    def outputs
+      GPU::KNative.gpu_kn_outputs(handle)
+    end
+
+    # kernel.out_dtypes -> Array<Integer> (dtype code for each output array).
+    def out_dtypes
+      k = handle
+      n = GPU::KNative.gpu_kn_outputs(k)
+      out = []
+      i = 0
+      while i < n
+        out << GPU::KNative.gpu_kn_out_dtype_at(k, i)
+        i += 1
+      end
+      out
+    end
+
+    # kernel.call(*arrays) -> GPU::NArray (or Array of GPU::NArray for a
+    # multi-output kernel), or the reduced Float for a reduction.
     def call(*args)
       k = handle
       GPU.raise_last if GPU::KNative.gpu_kn_check_call(k, args.size) != 0
+      inputs = GPU::KNative.gpu_kn_inputs(k)
+      outputs = GPU::KNative.gpu_kn_outputs(k)
+      multi_output = @multi_output ? true : false
       i = 0
       while i < args.size
         v = args[i]
@@ -192,51 +334,141 @@ module GPU
         end
         i += 1
       end
-      return Kernel.call1(self, k, args[0]) if args.size == 1
-      Kernel.call2(self, k, args[0], args[1])
-    end
 
-    # A call with one array. One shape; and a kernel reads its input as the
-    # dtype it was compiled for: for another, the shared Ruby compiles the
-    # block again (#variant), and keeps that kernel in @variants, which is also
-    # what keeps it alive here.
-    def self.call1(kernel, k, a)
-      ha = a.handle
-      needs = GPU::KNative.gpu_kn_check_arrays(k, ha, nil)
-      GPU.raise_last if needs < 0
+      # One shape; and a kernel reads its inputs as the dtypes it was compiled
+      # for. For other arrays the shared Ruby compiles the block again
+      # (#variant), and keeps that kernel in @variants, which is also what
+      # keeps it alive here (together with the `kernel` local).
+      has_axis = GPU::KNative.gpu_kn_has_axis(k) != 0
+      orig_axis = GPU::KNative.gpu_kn_axis(k)
+      orig_reduce = GPU::KNative.gpu_kn_reduce(k)
+      Kernel.stage_call_inputs(args)
+      needs = GPU::KNative.gpu_kn_call_check_arrays(k)
+      if needs < 0
+        GPU::KNative.gpu_kn_call_args_reset
+        GPU.raise_last
+      end
+      if has_axis
+        is_scalar = GPU::KNative.gpu_kn_call_check_axis(k)
+        if is_scalar < 0
+          GPU::KNative.gpu_kn_call_args_reset
+          GPU.raise_last
+        end
+        if is_scalar != 0
+          GPU::KNative.gpu_kn_call_args_reset
+          return reduce_all(args) unless @tree.nil?
+          return Kernel.call_raw_axis_scalar(k, args)
+        end
+      end
+      chosen = self
       if needs != 0
-        kernel = Kernel.kernel_arg(kernel.variant(GPU::Native.gpu_core_buffer_dtype(ha)))
-        k = kernel.handle
-        GPU.raise_last if GPU::KNative.gpu_kn_check_variant(k, 1, ha, nil) != 0
+        codes = []
+        i = 0
+        while i < args.size
+          codes << GPU::Native.gpu_core_buffer_dtype(args[i].handle)
+          i += 1
+        end
+        GPU::KNative.gpu_kn_call_args_reset
+        chosen = Kernel.kernel_arg(self.variant(*codes))
+        k = chosen.handle
+        # Re-stage after running Ruby: #variant may have called another kernel.
+        Kernel.stage_call_inputs(args)
+        if GPU::KNative.gpu_kn_call_check_variant(k, inputs, outputs) != 0 ||
+           GPU::KNative.gpu_kn_call_check_arrays(k) != 0 ||
+           (has_axis && GPU::KNative.gpu_kn_call_check_axis(k) != 0)
+          GPU::KNative.gpu_kn_call_args_reset
+          GPU.raise_last
+        end
+        if (GPU::KNative.gpu_kn_has_axis(k) != 0) != has_axis ||
+           (has_axis && (GPU::KNative.gpu_kn_axis(k) != orig_axis ||
+                         GPU::KNative.gpu_kn_reduce(k) != orig_reduce))
+          GPU::KNative.gpu_kn_call_args_reset
+          raise RuntimeError, "GPU::Kernel#variant returned a kernel for another reduction"
+        end
       end
-      if GPU::KNative.gpu_kn_reduce(k) == GPU::KNative::GPU_KN_REDUCE_NONE
-        klass = Kernel.dtype_class(GPU::KNative.gpu_kn_out_dtype(k))
-        return NArray.wrap(klass, GPU::KNative.gpu_kn_call(k, ha, nil))
+
+      if GPU::KNative.gpu_kn_reduce(k) == GPU::KNative::GPU_KN_REDUCE_NONE || has_axis
+        classes = Kernel.lookup_output_classes(k, outputs)
+        nout = GPU::KNative.gpu_kn_call_ex(k)
+        GPU.raise_last if nout < 0
+        return Kernel.wrap_outputs(classes, nout, multi_output)
       end
+
       out = IO::Buffer.new(8)
-      GPU.raise_last if GPU::KNative.gpu_kn_call_reduce(k, ha, nil, out) != 0
+      GPU.raise_last if GPU::KNative.gpu_kn_call_reduce_ex(k, out) != 0
       out.get_value(:f64, 0)
     end
 
-    # The same with two arrays.
-    def self.call2(kernel, k, a, b)
-      ha = a.handle
-      hb = b.handle
-      needs = GPU::KNative.gpu_kn_check_arrays(k, ha, hb)
-      GPU.raise_last if needs < 0
-      if needs != 0
-        kernel = Kernel.kernel_arg(kernel.variant(GPU::Native.gpu_core_buffer_dtype(ha),
-                                                  GPU::Native.gpu_core_buffer_dtype(hb)))
-        k = kernel.handle
-        GPU.raise_last if GPU::KNative.gpu_kn_check_variant(k, 2, ha, hb) != 0
+    # Stage validated GPU::NArray objects from `args` into the core's
+    # call-argument list.
+    def self.stage_call_inputs(args)
+      GPU::KNative.gpu_kn_call_args_reset
+      i = 0
+      while i < args.size
+        if GPU::KNative.gpu_kn_call_args_add(args[i].handle) != 0
+          GPU::KNative.gpu_kn_call_args_reset
+          GPU.raise_last
+        end
+        i += 1
       end
-      if GPU::KNative.gpu_kn_reduce(k) == GPU::KNative::GPU_KN_REDUCE_NONE
-        klass = Kernel.dtype_class(GPU::KNative.gpu_kn_out_dtype(k))
-        return NArray.wrap(klass, GPU::KNative.gpu_kn_call(k, ha, hb))
+    end
+
+    # Look up Ruby dtype classes before creating any GPU buffers.
+    def self.lookup_output_classes(k, outputs)
+      classes = []
+      i = 0
+      while i < outputs
+        classes << Kernel.dtype_class(GPU::KNative.gpu_kn_out_dtype_at(k, i))
+        i += 1
       end
-      out = IO::Buffer.new(8)
-      GPU.raise_last if GPU::KNative.gpu_kn_call_reduce(k, ha, hb, out) != 0
-      out.get_value(:f64, 0)
+      classes
+    end
+
+    # Take `nout` output buffers from the core and wrap them into either a
+    # single GPU::NArray (when !multi_output) or an Array of GPU::NArray.
+    def self.wrap_outputs(classes, nout, multi_output)
+      unless multi_output
+        buf = GPU::KNative.gpu_kn_take_output(0)
+        if buf == nil
+          GPU::KNative.gpu_kn_outputs_reset
+          raise RuntimeError, "GPU kernel output buffer missing"
+        end
+        return NArray.wrap(classes[0], buf)
+      end
+      result = []
+      i = 0
+      while i < nout
+        buf = GPU::KNative.gpu_kn_take_output(i)
+        if buf == nil
+          GPU::KNative.gpu_kn_outputs_reset
+          raise RuntimeError, "GPU kernel output buffer missing"
+        end
+        result << NArray.wrap(classes[i], buf)
+        i += 1
+      end
+      result
+    end
+
+    # Raw GLSL axis kernel without a Ruby tree on a 1-D array: run with m=1
+    # and read back the single float32 element.
+    def self.call_raw_axis_scalar(k, args)
+      Kernel.stage_call_inputs(args)
+      nout = GPU::KNative.gpu_kn_call_ex(k)
+      GPU.raise_last if nout < 0
+      out_buf = GPU::KNative.gpu_kn_take_output(0)
+      if out_buf == nil
+        GPU::KNative.gpu_kn_outputs_reset
+        raise RuntimeError, "GPU kernel output buffer missing"
+      end
+      mapped = GPU::Native.gpu_core_buffer_map(out_buf)
+      if mapped == nil
+        GPU::Native.gpu_core_buffer_release(out_buf)
+        GPU.raise_last
+      end
+      val = GPU::NANative.gpu_na_load_float(mapped, GPU::Native::GPU_CORE_DTYPE_FLOAT32, 0)
+      GPU::Native.gpu_core_buffer_unmap(out_buf)
+      GPU::Native.gpu_core_buffer_release(out_buf)
+      val
     end
 
     # kernel.precompiled? -> true when the kernel's SPIR-V came from the table
@@ -315,6 +547,12 @@ module GPU
       raise TypeError, "#{NArray.value_name(v)} cannot be converted to String"
     end
 
+    # An argument that the binding for mruby reads with mrb_get_args "A".
+    def self.array_arg(v)
+      return v if v.is_a?(Array)
+      raise TypeError, "#{NArray.value_name(v)} cannot be converted to Array"
+    end
+
     # What #variant returned, which the binding for mruby reads as a kernel
     # (mrb_data_get_ptr).
     def self.kernel_arg(v)
@@ -344,13 +582,20 @@ module GPU
   # call, and the kernel for that kind of call (its signature) is compiled by
   # the shared Ruby the first time.
   class Fused
-    # fused.call(*args) -> a new array, in one dispatch. Each argument is an
-    # array or a number; the result has the arrays' broadcast shape and the
-    # dtype of the block's expression.
+    # fused.call(*args) -> a new array (or Array of new arrays for a
+    # multi-output block), in one dispatch. Each argument is an array or a
+    # number; the result has the arrays' broadcast shape and the dtype(s) of
+    # the block's expression(s).
     def call(*args)
       Fused.check_arity(self, args.size)
+      outputs_v = @outputs
+      outputs = outputs_v.nil? ? 1 : (outputs_v.is_a?(Integer) ? outputs_v : -1)
+      if outputs < 1
+        raise TypeError, "a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new"
+      end
+      multi_output = @multi_output ? true : false
       Fused.plan(self, args)
-      GPU.raise_last if GPU::KNative.gpu_kn_fuse_check_device != 0
+      GPU.raise_last if GPU::KNative.gpu_kn_fuse_check_device_ex(outputs) != 0
       # The kernel for this signature: compiled by the shared Ruby the first
       # time, and kept in @kernels, which is also what keeps it alive here.
       kernels = @kernels
@@ -360,7 +605,12 @@ module GPU
       kernel = specialize(sig) if kernel.nil?
       kernel = Kernel.kernel_arg(kernel)
       k = kernel.handle
-      klass = Kernel.dtype_class(GPU::KNative.gpu_kn_out_dtype(k))
+      got_outputs = GPU::KNative.gpu_kn_outputs(k)
+      if got_outputs != outputs
+        raise RuntimeError,
+              "GPU.fuse: expected a kernel with #{outputs} output(s) for #{sig.inspect}, got #{got_outputs}"
+      end
+      classes = Kernel.lookup_output_classes(k, outputs)
       # Ruby may have run since the plan: #specialize, or the default of
       # @kernels, which kernels[sig] runs for a signature the Hash does not
       # hold. That Ruby may have planned calls of its own: plan this one
@@ -370,9 +620,14 @@ module GPU
       # taken the plan by then.
       Fused.plan(self, args)
       if GPU::KNative.gpu_kn_fuse_signature != sig
-        raise RuntimeError, "GPU.fuse: the arguments changed while the kernel for #{sig} was made"
+        raise RuntimeError, "GPU.fuse: the arguments changed while the kernel for #{sig.inspect} was made"
       end
-      NArray.wrap(klass, GPU::KNative.gpu_kn_fuse_call(k))
+      unless multi_output
+        return NArray.wrap(classes[0], GPU::KNative.gpu_kn_fuse_call(k))
+      end
+      nout = GPU::KNative.gpu_kn_fuse_call_ex(k)
+      GPU.raise_last if nout < 0
+      Kernel.wrap_outputs(classes, nout, true)
     end
 
     # fused.signature(*args) -> String, e.g. "2:bb". Which kernel a call with
@@ -479,6 +734,141 @@ module GPU
                                                   extents[2], extents[3])
       GPU.raise_last if status != 0
     end
+  end
+
+  # Hand-written GLSL compute shaders dispatched directly on GPU::NArray
+  # buffers (src/gpu_kernel.c has the same methods for mruby). For trusted
+  # code only. Keyword wrappers .new, #call and GPU.raw_kernel are in
+  # mrblib/gpu_kernel.rb.
+  class RawKernel
+    # GPU::RawKernel.compile(glsl, buffers, push_constants = 0) -> GPU::RawKernel
+    def self.compile(glsl, buffers, push_constants = 0)
+      source = Kernel.string_arg(glsl)
+      unless buffers.is_a?(Integer)
+        raise TypeError, "buffers: expects an Integer, got #{buffers.class}"
+      end
+      unless push_constants.is_a?(Integer)
+        raise TypeError, "push_constants: expects an Integer, got #{push_constants.class}"
+      end
+      b = NArray.integer_arg(buffers)
+      p = NArray.integer_arg(push_constants)
+      handle = GPU::KNative.gpu_kn_compile_raw(source, source.bytesize, b, p)
+      Kernel.raise_compile_failure if handle == nil
+      RawKernel.wrap(self, handle, source)
+    end
+
+    def self.wrap(klass, handle, source)
+      k = klass.allocate
+      k.adopt(handle)
+      k.instance_variable_set(:@glsl, source.dup)
+      k
+    end
+
+    def adopt(handle)
+      raise TypeError, "#{self.class} already has a kernel" unless @handle.nil?
+      @handle = handle
+      ObjectSpace.define_finalizer(self, Kernel.releaser(handle))
+    end
+
+    def initialize_copy(other)
+      @handle = nil
+    end
+    private :initialize_copy
+
+    def handle
+      raise TypeError, "uninitialized #{self.class} (expected GPU::RawKernel)" if @handle.nil?
+      @handle
+    end
+
+    def glsl
+      handle
+      @glsl
+    end
+
+    def buffers
+      GPU::KNative.gpu_kn_inputs(handle)
+    end
+
+    def push_constants
+      GPU::KNative.gpu_kn_push_constant_size(handle)
+    end
+
+    def precompiled?
+      GPU::KNative.gpu_kn_precompiled(handle) != 0
+    end
+
+    # raw._call(args_array, groups, push) -> nil.
+    def _call(args, groups, push)
+      k = handle
+      unless args.is_a?(Array)
+        raise TypeError, "wrong argument type #{args.class} (expected Array)"
+      end
+      GPU.raise_last if GPU::KNative.gpu_kn_raw_check_call(k, args.size) != 0
+
+      g0 = 0
+      g1 = 1
+      g2 = 1
+      if groups.is_a?(Integer)
+        g0 = NArray.integer_arg(groups)
+      elsif groups.is_a?(Array)
+        n = groups.size
+        if n < 1 || n > 3
+          raise ArgumentError, "groups: takes 1 to 3 workgroup counts, got #{n}"
+        end
+        i = 0
+        while i < n
+          e = groups[i]
+          unless e.is_a?(Integer)
+            raise TypeError, "groups: elements must be Integers, got #{e.class} at index #{i}"
+          end
+          val = NArray.integer_arg(e)
+          if i == 0
+            g0 = val
+          elsif i == 1
+            g1 = val
+          else
+            g2 = val
+          end
+          i += 1
+        end
+      else
+        raise TypeError, "groups: expects an Integer or Array of 1 to 3 Integers, got #{groups.class}"
+      end
+
+      push_bytes = ""
+      push_size = 0
+      unless push.nil?
+        unless push.is_a?(String)
+          raise TypeError, "push: expects a String of packed bytes or nil, got #{push.class}"
+        end
+        push_bytes = push
+        push_size = push.bytesize
+      end
+
+      # Validate every argument before touching the core's buffer list.
+      i = 0
+      while i < args.size
+        arg = args[i]
+        unless NArray.buffer?(arg)
+          raise TypeError,
+                "GPU::RawKernel#call expects a GPU::NArray, got #{arg.class} as argument #{i + 1}"
+        end
+        i += 1
+      end
+
+      GPU::KNative.gpu_kn_raw_args_reset
+      i = 0
+      while i < args.size
+        if GPU::KNative.gpu_kn_raw_args_add_buffer(args[i].handle) != 0
+          GPU::KNative.gpu_kn_raw_args_reset
+          GPU.raise_last
+        end
+        i += 1
+      end
+      GPU.raise_last if GPU::KNative.gpu_kn_raw_call(k, g0, g1, g2, push_bytes, push_size) != 0
+      nil
+    end
+    private :_call
   end
 end
 

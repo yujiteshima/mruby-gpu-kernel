@@ -13,6 +13,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `glsl_test.rb` | 25 float literals, and the GLSL of 17 kernels: 11 from `GPU.kernel_source` (the vocabulary, `where`, `iterate` within `iterate`, dtypes, reductions, `row` and `col`) and 6 from `GPU.fuse`, of signatures of several kinds | Yes |
 | `memory_test.rb` | 1,500 rounds of `GPU.fuse`, `map` and a reduction over temporaries, with a collection every 64 rounds; 40 kernels compiled from GLSL and dropped; 50 `GPU::Fused` made and dropped; every result checked | Yes |
 | `table_test.rb` | A program without a table: its counts, its mode, and its kernels compiled when it runs | Yes |
+| `extensions_test.rb` | 3+ inputs, multi-output `GPU.kernel` and `GPU.fuse`, `axis:` reductions, `sum(axis:)` forwarding, and `GPU::RawKernel` | Yes |
 | `binding_test.rb` | What only the binding for Spinel has: `GPU::KNative`, `GPU::Kernel.wrap`, `#handle`, `#adopt` refusing a second kernel, copies without one, and the finalizer that gives a kernel's pipeline back | No |
 
 This directory is a spin application, because `spin test` runs the programs

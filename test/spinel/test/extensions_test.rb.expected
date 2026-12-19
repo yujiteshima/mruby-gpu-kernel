@@ -1,0 +1,69 @@
+== device limit
+true
+== 3-input GPU.kernel and multi-output
+3
+1
+[0]
+nil
+[111, 222, 333, 444]
+GPU::UInt8
+[111, 222, 63, 84]
+2
+2
+[0, 1]
+GPU::SFloat
+GPU::UInt8
+[2, 4, 6, 8]
+[1, 2, 3, 4]
+2
+[0, 0]
+[11, 22, 33, 44]
+== multi-output GPU.fuse
+2
+GPU::SFloat
+GPU::UInt16
+[[11, 22], [13, 24]]
+[[10, 20], [10, 20]]
+TypeError: String cannot be converted to Array
+TypeError: String cannot be converted to Array
+TypeError: String cannot be converted to Array
+== axis reductions
+[10, 14, 18]
+[9, 18]
+[5, 7, 9]
+12
+1
+1
+[3, 6]
+[5, 7]
+0
+18
+[15, 21, 27]
+TypeError: String cannot be converted to Array
+IndexError: axis 2 is out of bounds for an array of 2 dimensions
+TypeError: axis must be an Integer or nil, got Float
+ArgumentError: axis: requires reduce: (:sum, :min or :max)
+ArgumentError: reduce: supports a single output expression, got 2
+== GPU::RawKernel
+true
+2
+8
+false
+true
+[2, 4, 6, 8]
+true
+[0, 0, 0, 0]
+0
+true
+[4, 0]
+TypeError: buffers: expects an Integer, got Float
+TypeError: push_constants: expects an Integer, got Float
+TypeError: uninitialized GPU::RawKernel (expected GPU::RawKernel)
+TypeError: uninitialized GPU::RawKernel (expected GPU::RawKernel)
+TypeError: uninitialized GPU::RawKernel (expected GPU::RawKernel)
+ArgumentError: this raw kernel takes 2 buffer(s), got 1
+ArgumentError: groups: takes 1 to 3 workgroup counts, got 0
+TypeError: groups: elements must be Integers, got Float at index 1
+TypeError: groups: expects an Integer or Array of 1 to 3 Integers, got String
+TypeError: push: expects a String of packed bytes or nil, got Integer
+TypeError: GPU::RawKernel#call expects a GPU::NArray, got Integer as argument 2

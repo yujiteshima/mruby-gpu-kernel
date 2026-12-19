@@ -38,3 +38,15 @@ after they were dropped: 0
 after 40 were compiled, called and dropped one by one: 0
 after 20 GPU::Fused of 20 sources were called and dropped: 20
 arrays alive after the results of 40 calls were dropped, beyond those before: 0
+== raw kernel handle and finalizer
+true
+-1
+TypeError: this kernel was not compiled as a GPU::RawKernel
+1
+0
+0
+0
+TypeError: GPU::RawKernel already has a kernel
+TypeError: uninitialized GPU::RawKernel (expected GPU::RawKernel)
+raw pipeline held: 1
+raw pipeline after drop: 0
