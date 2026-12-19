@@ -1,0 +1,3 @@
+rounds with a wrong result: 0
+kernels compiled and dropped, results right: true
+fused objects made and dropped: 50

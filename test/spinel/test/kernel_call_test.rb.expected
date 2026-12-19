@@ -1,0 +1,49 @@
+== one array
+class: GPU::Kernel
+inputs: 1
+reduce: nil
+dtypes: [0]
+twice.call(a): [3, 5, 7, 9]
+its class: GPU::SFloat
+its shape: [4]
+precompiled?: false
+== two arrays
+k2.call(a, b): [9, 38, 87, 156]
+k2.inputs: 2
+== map and map2
+map: [1, 7, 17, 31]
+map2: [-10, -20, 30, 40]
+map with sqrt: [9, 9, 7, 3, 11]
+map with iterate: [22, 28]
+nested iterate: [6, 12]
+nested iterate in map: [6, 12]
+== other dtypes: the kernel compiles itself again
+twice.call(UInt8): [3, 5, 501, 511]
+its class: GPU::SFloat
+twice.variant(1).dtypes: [1]
+the same variant again: true
+twice.call(UInt16): [3, 131071]
+twice.call(Int32): [-9, 15]
+k2.call(Int32, UInt8): [-3, 796]
+its class: GPU::Int32
+== dtypes:
+UInt8 + 1: [2, 3, 251, 0]
+its class: GPU::UInt8
+inc.dtypes: [1]
+Int32 * Int32 - 1: [14, -25]
+its class: GPU::Int32
+== two dimensions, row and col
+row * 10 + col: [0, 1, 2, 10, 11, 12]
+its shape: [2, 3]
+== a kernel compiled from GLSL
+class: GPU::Kernel
+glsl is the source: true
+call: [0, 1, 2, 3]
+inputs of a kernel from GLSL: nil
+precompiled?: false
+== a subclass of GPU::Kernel
+compile made a: CountedKernel
+its call: [0, 1, 2, 3]
+initialize ran, after compile: 0
+initialize ran, after new: 1
+the object of new: "uninitialized CountedKernel (expected GPU::Kernel)"

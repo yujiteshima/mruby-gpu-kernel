@@ -13,6 +13,26 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The programs of test/spinel/test that use only what both forms have: all
+  # but binding_test.rb, which uses what only the binding for Spinel has. The
+  # "kernel" jobs run them under mruby and compare the output with the same
+  # .expected that `spin test` compares Spinel's with (test/spinel/README.md):
+  # the two bindings must print the same bytes, and mruby must exit with
+  # status 0. Once more with GPU_CORE_GC_STRESS=1.
+  TWIN_TESTS: >-
+    test/spinel/test/fuse_test.rb
+    test/spinel/test/kernel_call_test.rb
+    test/spinel/test/reduce_test.rb
+    test/spinel/test/errors_test.rb
+    test/spinel/test/glsl_test.rb
+    test/spinel/test/memory_test.rb
+    test/spinel/test/table_test.rb
+
+  # The Spinel commit that the "spin test" job builds and caches. Move it in a
+  # pull request of its own, which the programs of test/spinel must pass.
+  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+
 jobs:
   test:
     name: kernel (mruby ${{ matrix.mruby }}, ${{ matrix.os }}, Ruby ${{ matrix.ruby }})
@@ -89,6 +109,30 @@ jobs:
           GPU_CORE_GC_STRESS=1 "$RUNNER_TEMP/mruby/build/host/bin/mruby" test/kernel_test.rb | tee "$RUNNER_TEMP/test-stress.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-stress.log"
 
+      - name: The programs of the Spinel form, under mruby
+        # TWIN_TESTS, before the build has a table (table_test.rb prints that
+        # it has none). Then once more with the stress switch: every program
+        # prints the same with it.
+        shell: bash
+        run: |
+          failed=0
+          for stress in '' 1; do
+            for program in $TWIN_TESTS; do
+              status=0
+              GPU_CORE_GC_STRESS="$stress" "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$program" \
+                > "$RUNNER_TEMP/twin.out" 2>&1 || status=$?
+              if [ "$status" -eq 0 ] && cmp -s "$RUNNER_TEMP/twin.out" "$program.expected"; then
+                echo "same as its .expected${stress:+, with GPU_CORE_GC_STRESS=1}: $program"
+              else
+                diff -u "$program.expected" "$RUNNER_TEMP/twin.out" | head -60 || true
+                echo "::error file=$program::under mruby (exit status $status${stress:+, GPU_CORE_GC_STRESS=1}), $program does not print its .expected"
+                failed=$((failed + 1))
+              fi
+            done
+          done
+          echo "The programs of the Spinel form under mruby: $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
       - name: Build again, with the kernels of the test programs compiled now
         # The same build, with a table: Prism finds the program's blocks, the
         # mruby that was just built traces them, and glslangValidator compiles
@@ -150,6 +194,25 @@ jobs:
           GPU_KERNEL_TABLE="$RUNNER_TEMP/table.c" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
           "$GITHUB_WORKSPACE/test/aot/run.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/aot-table.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-table.log"
+
+      - name: The table of the Spinel application, in mruby
+        # test/spinel/table/native/gpu_kernel_aot_table.c is the table of a
+        # Spinel application, traced by mruby (test/spinel/README.md). Built
+        # into mruby with GPU_KERNEL_TABLE, it serves the same program the
+        # same way: every kernel from the table under the strict mode, with
+        # no GLSL compiler, and the bytes that Spinel prints.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mruby"
+          GPU_KERNEL_TABLE="$GITHUB_WORKSPACE/test/spinel/table/native/gpu_kernel_aot_table.c" \
+            MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          program="$GITHUB_WORKSPACE/test/spinel/table/test/hits_test.rb"
+          for stress in '' 1; do
+            env PATH=/nonexistent GLSLANG=/nonexistent/glslangValidator GPU_CORE_GC_STRESS="$stress" \
+              build/host/bin/mruby "$program" > "$RUNNER_TEMP/hits.out" 2>&1
+            diff -u "$program.expected" "$RUNNER_TEMP/hits.out"
+            echo "the Spinel application's program under mruby, with its table${stress:+ and GPU_CORE_GC_STRESS=1}: the same bytes"
+          done
 
       - name: A cross build, whose table the host build's mruby makes
         # The "device" is this machine again, so that its mruby can be run. A
@@ -249,3 +312,123 @@ jobs:
             -lvulkan -lm -o "$RUNNER_TEMP/core-alone"
           echo "linked: the core with the runtime's core and -lvulkan"
           "$RUNNER_TEMP/core-alone"
+
+  # The binding for Spinel (gpu_kernel.rb), on lavapipe: `spin test` in
+  # test/spinel, the programs of both forms and binding_test.rb, and in
+  # test/spinel/table, the application with a table, with Spinel built at
+  # SPINEL_COMMIT. Then once more with the stress switch. spin compiles the
+  # core from this checkout and takes mruby-gpu-runtime and mruby-gpu-narray
+  # as spin.toml says; each program's output must equal its .expected.
+  spinel:
+    name: spin test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # The two spin applications, relative to the repository root.
+      SPIN_TEST_DIRS: test/spinel test/spinel/table
+      # How Spinel is built: the Ruby that runs its build, and the commands,
+      # run with bash -e. The cache key holds a hash of both, so changing
+      # them builds Spinel again instead of restoring one built the old way.
+      SPINEL_RUBY: '3.4'
+      SPINEL_BUILD: |
+        git clone --quiet https://github.com/matz/spinel.git "$RUNNER_TEMP/spinel-src"
+        cd "$RUNNER_TEMP/spinel-src"
+        git checkout --quiet "$SPINEL_COMMIT"
+        make deps
+        make -j"$(nproc)"
+        make install PREFIX="$RUNNER_TEMP/spinel"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the toolchain, glslang and Mesa lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential mesa-vulkan-drivers libvulkan-dev glslang-tools vulkan-tools
+          # The programs compile their kernels when they run, as in mruby:
+          # glslangValidator is needed then (the application with a table
+          # needs none, and its program checks that).
+          echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
+          # spin keeps compiled package C and fetched packages under
+          # XDG_CACHE_HOME, shared by every checkout of a package version.
+          echo "XDG_CACHE_HOME=$RUNNER_TEMP/spin-cache" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/spinel/bin" >> "$GITHUB_PATH"
+
+      - name: Name the Spinel cache
+        id: spinel-key
+        shell: bash
+        run: |
+          build=$(printf 'ruby %s\n%s' "$SPINEL_RUBY" "$SPINEL_BUILD" | sha256sum | cut -c1-16)
+          echo "key=spinel-$SPINEL_COMMIT-$RUNNER_OS-$RUNNER_ARCH-$build" >> "$GITHUB_OUTPUT"
+
+      # The toolchain as `make install` lays it out. The compiler needs more
+      # than bin/ and lib/ of its build tree (builtins/, packages/), and the
+      # installed tree has all of it.
+      - name: Restore Spinel
+        id: spinel
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/spinel
+          key: ${{ steps.spinel-key.outputs.key }}
+
+      # Building Spinel runs Ruby with Prism, which Ubuntu 24.04's Ruby 3.2
+      # does not have.
+      - uses: ruby/setup-ruby@v1
+        if: steps.spinel.outputs.cache-hit != 'true'
+        with:
+          ruby-version: ${{ env.SPINEL_RUBY }}
+
+      - name: Build Spinel
+        if: steps.spinel.outputs.cache-hit != 'true'
+        run: bash -e -c "$SPINEL_BUILD"
+
+      - name: Run spin test
+        shell: bash
+        run: |
+          spinel --version
+          vulkaninfo --summary | grep -E 'deviceName|driverName'
+          status=0
+          for dir in $SPIN_TEST_DIRS; do
+            echo "== $dir"
+            (cd "$dir" && spin test) | tee "$RUNNER_TEMP/spin-test.log" || status=1
+            echo "spin test in $dir, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test.log")" >> "$GITHUB_STEP_SUMMARY"
+            # No program skips itself (test/spinel/README.md).
+            if grep -q '^skip ' "$RUNNER_TEMP/spin-test.log"; then
+              echo "::error::spin test in $dir skipped a program: $(grep -m1 '^skip ' "$RUNNER_TEMP/spin-test.log")"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Run spin test with GPU_CORE_GC_STRESS=1
+        # The same programs, with a collection before every creation of a
+        # buffer. spin test builds nothing again; it runs each program.
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          status=0
+          for dir in $SPIN_TEST_DIRS; do
+            echo "== $dir"
+            (cd "$dir" && spin test) | tee "$RUNNER_TEMP/spin-test-stress.log" || status=1
+            echo "spin test in $dir with GPU_CORE_GC_STRESS=1, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test-stress.log")" >> "$GITHUB_STEP_SUMMARY"
+            if grep -q '^skip ' "$RUNNER_TEMP/spin-test-stress.log"; then
+              echo "::error::spin test in $dir with GPU_CORE_GC_STRESS=1 skipped a program: $(grep -m1 '^skip ' "$RUNNER_TEMP/spin-test-stress.log")"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: The application with a table, without a GLSL compiler
+        # Its kernels come from the table: the program prints the same with no
+        # glslangValidator to run.
+        shell: bash
+        run: |
+          cd test/spinel/table
+          env PATH=/nonexistent GLSLANG=/nonexistent/glslangValidator build/test/hits_test > "$RUNNER_TEMP/hits.out" 2>&1
+          diff -u test/hits_test.rb.expected "$RUNNER_TEMP/hits.out"
+          echo "the application with a table, without a GLSL compiler: the same bytes"

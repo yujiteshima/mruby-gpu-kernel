@@ -754,6 +754,82 @@ test/aot/run.sh /path/to/mruby/build/host/bin/mruby    # ALL TESTS PASSED
 `test/aot/damaged.sh` is the test of a damaged table; `test/aot/damage.rb` makes one
 from a table file, for `GPU_KERNEL_TABLE`.
 
+## The Spinel form
+
+[Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one
+executable. This repository is a spin package as well as an mrbgem: `spin.toml` makes it
+the package `gpu_kernel`, and `require "gpu_kernel"` loads [`gpu_kernel.rb`](gpu_kernel.rb),
+the binding for Spinel. It declares the core's functions with `ffi_func`, in
+`GPU::KNative`, and defines over them what the binding for mruby defines in C:
+`GPU::Kernel.compile` and the other class methods, `GPU::Kernel#call`, and
+`GPU::Fused#call`, `#signature` and `#signature_for`, with the same checks and the same
+messages. Then it loads `mrblib/gpu_kernel.rb`, the Ruby that both forms share: the tracer,
+`GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`. spin compiles the core, `src/core/`, and
+never the binding for mruby. The design is mruby-gpu-runtime's
+[docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md).
+
+```toml
+# spin.toml of an application: mruby-gpu-runtime and mruby-gpu-narray come with it
+[dependencies]
+gpu_kernel = { git = "https://github.com/yujiteshima/mruby-gpu-kernel" }
+```
+
+```ruby
+require "gpu_kernel"                      # the one line that mruby does not need
+f    = GPU.fftfreq(256)
+low  = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+mask = low.(f.reshape(1, 256), f.reshape(256, 1))
+```
+
+What each form has:
+
+| | mruby | Spinel |
+|---|---|---|
+| `GPU.kernel`, `GPU.fuse`, `map`, `map2`, `sum`, `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
+| `GPU::Kernel.compile`, `#call`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
+| A table of kernels compiled when the program is built | `GPU_KERNEL_PRECOMPILE`, or `GPU_KERNEL_TABLE` ([above](#compiling-kernels-when-the-program-is-built)) | The table's C in the application's own package (below) |
+| The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, source)`, `#handle` |
+
+Both forms print the same GLSL for a block, to the byte, because the float literals come
+from the core (`gpu_kn_float_literal`). So a table traced by mruby serves a Spinel program.
+For a Spinel application:
+
+1. Trace its blocks with an mruby that has this gem, and write the table into the
+   application's `native/`:
+   `tools/aot/gpu-kernel-aot --mruby /path/to/bin/mruby --out native/gpu_kernel_aot_table.c bin/app.rb`
+2. Copy `src/core/gpu_kernel_aot.h` to the application's root. spin compiles an
+   application's C with `-I` of its root alone, and the table includes that header.
+3. Name the table in the application's `spin.toml`: `sources = ["native/*.c"]`.
+
+The table's definitions are strong and win over the core's weak default, which a program
+without a table links instead: it compiles each kernel when it is first used, as in
+mruby. [test/spinel/table](test/spinel/README.md#an-application-with-a-table) is such an
+application, and mruby built with its table file prints what it prints.
+
+Three things to know:
+
+- A Float on the left of an operator in a block, `2.0 * x`, raises TypeError in both forms
+  ([Two rules](#two-rules)), each with a message of its own: mruby's "GPU::Expr cannot be
+  converted to Float", and Spinel's "GPU::Expr can't be coerced into Float".
+- A subclass of `GPU::Kernel`: `compile` makes its object without `initialize`, and `new`
+  calls it, in both forms (unlike the array classes of mruby-gpu-narray, whose `new` is C
+  in mruby). An object of `new`, `allocate`, `dup` or `clone` has no kernel in either form,
+  and raises TypeError at its first use.
+- A program that Spinel compiles must be one it can type. Where a block of this gem meets
+  a limit of Spinel's (at the commit CI builds), [test/spinel](test/spinel/README.md#rules-for-the-programs)
+  says so. The one known today: an `iterate` within an `iterate`'s block, in `map` of an
+  array whose class Spinel does not know when it builds the program, such as one from `[]`,
+  `cast` or an operation. `GPU.kernel` and `GPU.fuse` take that block, and so does `map` of
+  an array from `new`, `zeros` or `seq`.
+
+The two bindings give the same answers because the core decides everything but the Ruby
+objects: the checks of a call, the plan of a fused call, the compile and the dispatch are
+the core's, and so are their messages. What each binding does itself, reading Ruby's
+arguments and choosing the class of a result, is written the same way in both. For the
+binding of another gem, `gpu_kernel.rb` lists the rules; the one that matters most: an
+object whose handle is passed to a core function is held in a local, in `self` or in an
+argument until the call returns, so that a collection inside the call cannot free it.
+
 ## How it fits together
 
 ```
@@ -798,6 +874,11 @@ both gems unless `build_config.rb` already lists them.
   `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL
   compiler in reach, and writes the same files as with the run-time compile. The core
   alone builds with `-Wall -Werror`, and `test/core/plan_once.c` passes.
+- **The Spinel form** — Spinel 4aba5e8. On macOS, `spin test` passes the eight programs of
+  [test/spinel](test/spinel/README.md) and the application with a table, with and without
+  `GPU_CORE_GC_STRESS=1`, and AddressSanitizer reports nothing in them. On the Raspberry
+  Pi 5, the nine programs of this gem at 531b9ab, packed on the Mac, build with `make` and
+  print the same bytes, with and without the switch.
 
 ## License
 

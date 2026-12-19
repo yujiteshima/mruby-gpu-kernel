@@ -1,0 +1,12 @@
+# The programs of the binding for Spinel (README.md in this directory).
+# spin takes the repository root as the package gpu_kernel, so the programs
+# run the core and the binding of this checkout.
+[package]
+name = "gpu_kernel_test"
+version = "0.2.0"
+# table/ is an application of its own, with the C of its table in native/:
+# none of it is this application's.
+exclude = ["table"]
+
+[dependencies]
+gpu_kernel = { path = "../.." }

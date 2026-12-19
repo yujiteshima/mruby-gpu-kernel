@@ -1,0 +1,12 @@
+# The spin package: the binding for Spinel (gpu_kernel.rb) over the core.
+# The same repository is the mrbgem (mrbgem.rake). See mruby-gpu-runtime's
+# docs/spinel.md, section 8, and README.md, "The Spinel form".
+[package]
+name = "gpu_kernel"
+version = "0.2.0"
+sources = ["src/core/*.c"]
+exclude = ["src/*.c"]        # the binding for mruby: spin never compiles it
+
+[dependencies]
+gpu_runtime = { git = "https://github.com/yujiteshima/mruby-gpu-runtime" }
+gpu_narray = { git = "https://github.com/yujiteshima/mruby-gpu-narray", ref = "yujiteshima/narray-spinel-mrbgpu-79" }

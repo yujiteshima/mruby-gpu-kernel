@@ -1,0 +1,24 @@
+== one array
+sum { x * x }: 204
+its class: Float
+min: -2
+max: -2
+sum with where: 4
+sum of halves: 36
+== two arrays
+dot: 120
+reduce: :sum of x * y: 120
+reduce: :max of x - y: 7
+== many workgroups
+sum of 100000 ones: 100000
+sum of 100000 halves: 100000
+max of seq: 69999
+min of seq - 5: -5
+== other dtypes
+sum of UInt8: 508
+max of Int32: 3
+dot of UInt16: 32
+== empty arrays
+sum of nothing: 0
+ArgumentError: min/max of an empty array
+ArgumentError: min/max of an empty array
