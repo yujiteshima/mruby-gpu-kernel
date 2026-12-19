@@ -30,16 +30,25 @@
 #pragma GCC optimize ("fp-contract=off")
 #endif
 
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "gpu_kernel_core.h"
 #include "gpu_kernel_aot.h"
 #include "gpu_kernel_fuse.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 /* The fuse rule has its own names for the limits, and the core's header has
  * the runtime's: they must agree. */
@@ -108,15 +117,19 @@ typedef struct {
   size_t length, room;
 } kn_text;
 
-static void text_add(kn_text *t, const char *s) {
-  size_t n = strlen(s);
+static void text_add_len(kn_text *t, const char *s, size_t n) {
+  if (n == 0) return;
   if (t->length + n + 1 > t->room) {
     size_t room = t->room ? t->room : 256;
-    while (room < t->length + n + 1) room *= 2;
+    while (room < t->length + n + 1) {
+      if (room > SIZE_MAX / 2) { room = t->length + n + 1; break; }
+      room *= 2;
+    }
     char *grown = (char *)realloc(t->text, room);
     if (!grown) {
       if (t->room == 0) return;
       n = t->room - t->length - 1;
+      if (n == 0) return;
     } else {
       t->text = grown;
       t->room = room;
@@ -125,6 +138,10 @@ static void text_add(kn_text *t, const char *s) {
   memcpy(t->text + t->length, s, n);
   t->length += n;
   t->text[t->length] = '\0';
+}
+
+static void text_add(kn_text *t, const char *s) {
+  text_add_len(t, s, strlen(s));
 }
 
 /* Record a failure of a compile whose message is `text`, and keep the whole
@@ -178,6 +195,121 @@ static uint8_t *read_file(const char *path, size_t *size) {
   return buf;
 }
 
+static char *make_temp_path(const char *tmpdir, unsigned long id, const char *ext) {
+  int need = snprintf(NULL, 0, "%s/mruby-gpu-kernel-%ld-%lu.%s",
+                      tmpdir, (long)getpid(), id, ext);
+  if (need < 0) return NULL;
+  char *path = (char *)malloc((size_t)need + 1);
+  if (!path) return NULL;
+  snprintf(path, (size_t)need + 1, "%s/mruby-gpu-kernel-%ld-%lu.%s",
+           tmpdir, (long)getpid(), id, ext);
+  return path;
+}
+
+static int is_exec_error(int err) {
+  return err == ENOENT || err == EACCES || err == EPERM || err == ENOEXEC ||
+         err == ENOTDIR || err == ELOOP || err == ENAMETOOLONG || err == EISDIR;
+}
+
+static void add_cannot_run_message(kn_text *msg, const char *src, size_t src_len,
+                                   const char *glslang, const char *detail) {
+  char what[160];
+  text_add(msg, "this kernel (");
+  text_add(msg, gpu_kernel_aot_describe(src, src_len, what, sizeof(what)));
+  text_add(msg, ") was not compiled when the program was built, and the GLSL "
+                "compiler could not be run now (");
+  text_add(msg, glslang);
+  text_add(msg, "): install glslang (glslangValidator on PATH), name the compiler "
+                "with GLSLANG=, or compile the kernel when the program is built "
+                "(GPU_KERNEL_PRECOMPILE; see the README)");
+  if (detail && *detail) {
+    text_add(msg, "\n");
+    text_add(msg, detail);
+  }
+}
+
+/* Run glslangValidator directly (no shell) with stdout and stderr merged into
+ * `log`. Returns:
+ *   0: exited with status 0
+ *   1: could not be run (*err is the exec/spawn errno, or 0 for status 126/127)
+ *   2: ran and failed (non-zero exit status or terminated by a signal)
+ *   3: pipe/spawn/wait error (*err is errno) */
+static int run_glslang(const char *glslang, char *comp_path, char *spv_path,
+                       kn_text *log, int *err, int *status) {
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    *err = errno;
+    return 3;
+  }
+  int flags = fcntl(pipefd[0], F_GETFD);
+  if (flags < 0 || fcntl(pipefd[0], F_SETFD, flags | FD_CLOEXEC) != 0) {
+    *err = errno;
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return 3;
+  }
+
+  posix_spawn_file_actions_t actions;
+  int rc = posix_spawn_file_actions_init(&actions);
+  if (rc != 0) {
+    *err = rc;
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return 3;
+  }
+  rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+  if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+  if (rc == 0 && pipefd[1] != STDOUT_FILENO && pipefd[1] != STDERR_FILENO) {
+    rc = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+  }
+  if (rc != 0) {
+    *err = rc;
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return 3;
+  }
+
+  char *argv[] = { (char *)glslang, (char *)"-V", comp_path, (char *)"-o", spv_path, NULL };
+  pid_t pid;
+  rc = posix_spawnp(&pid, glslang, &actions, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(pipefd[1]);
+  if (rc != 0) {
+    close(pipefd[0]);
+    *err = rc;
+    return is_exec_error(rc) ? 1 : 3;
+  }
+
+  char buf[4096];
+  for (;;) {
+    ssize_t got = read(pipefd[0], buf, sizeof(buf));
+    if (got > 0) {
+      text_add_len(log, buf, (size_t)got);
+    } else if (got == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  close(pipefd[0]);
+
+  pid_t wp;
+  do {
+    wp = waitpid(pid, status, 0);
+  } while (wp == -1 && errno == EINTR);
+  if (wp == -1) {
+    *err = errno;
+    return 3;
+  }
+  if (WIFEXITED(*status) && WEXITSTATUS(*status) == 0) return 0;
+  if (WIFEXITED(*status) && (WEXITSTATUS(*status) == 126 || WEXITSTATUS(*status) == 127)) {
+    *err = 0;
+    return 1;
+  }
+  return 2;
+}
+
 /* GLSL source -> SPIR-V, by glslangValidator: the words, which the caller
  * frees, or NULL with GPU_CORE_COMPILE recorded, whose message is
  * glslangValidator's own output, so that a bad block reads like a Ruby
@@ -188,19 +320,22 @@ static uint8_t *glsl_to_spirv(const char *src, size_t src_len, size_t *size) {
 
   static unsigned long seq = 0;
   unsigned long id = seq++;
-  char comp_path[1024], spv_path[1024], log_path[1024], cmd[4096];
-  snprintf(comp_path, sizeof(comp_path), "%s/mruby-gpu-kernel-%ld-%lu.comp",
-           tmpdir, (long)getpid(), id);
-  snprintf(spv_path, sizeof(spv_path), "%s/mruby-gpu-kernel-%ld-%lu.spv",
-           tmpdir, (long)getpid(), id);
-  snprintf(log_path, sizeof(log_path), "%s/mruby-gpu-kernel-%ld-%lu.log",
-           tmpdir, (long)getpid(), id);
+  char *comp_path = make_temp_path(tmpdir, id, "comp");
+  char *spv_path = make_temp_path(tmpdir, id, "spv");
+  if (!comp_path || !spv_path) {
+    free(comp_path);
+    free(spv_path);
+    compile_failf(GPU_CORE_NO_MEMORY, "out of host memory for temporary compiler paths");
+    return NULL;
+  }
 
   FILE *f = fopen(comp_path, "wb");
   if (!f) {
     kn_text text = { NULL, 0, 0 };
     text_add(&text, "cannot write ");
     text_add(&text, comp_path);
+    free(comp_path);
+    free(spv_path);
     compile_fail_text(GPU_CORE_COMPILE, &text);
     return NULL;
   }
@@ -210,45 +345,57 @@ static uint8_t *glsl_to_spirv(const char *src, size_t src_len, size_t *size) {
   const char *glslang = getenv("GLSLANG");
   if (!glslang || !*glslang) glslang = "glslangValidator";
 
-  snprintf(cmd, sizeof(cmd), "\"%s\" -V \"%s\" -o \"%s\" > \"%s\" 2>&1",
-           glslang, comp_path, spv_path, log_path);
-  int rc = system(cmd);
+  kn_text log = { NULL, 0, 0 };
+  int err = 0;
+  int status = 0;
+  int rc = run_glslang(glslang, comp_path, spv_path, &log, &err, &status);
 
   if (rc != 0) {
-    uint8_t *log = read_file(log_path, NULL);
     kn_text msg = { NULL, 0, 0 };
-    if (rc != -1 && WIFEXITED(rc) && (WEXITSTATUS(rc) == 126 || WEXITSTATUS(rc) == 127)) {
-      /* The shell's status for a command it could not find or run. Without
-       * this the message would be the shell's alone ("sh: ...: not found"). */
-      char what[160];
-      text_add(&msg, "this kernel (");
-      text_add(&msg, gpu_kernel_aot_describe(src, src_len, what, sizeof(what)));
-      text_add(&msg, ") was not compiled when the program was built, and the GLSL "
-                     "compiler could not be run now (");
+    if (rc == 1) {
+      /* Without this the message would be only "No such file or directory". */
+      add_cannot_run_message(&msg, src, src_len, glslang,
+                             err ? strerror(err) : log.text);
+    } else if (rc == 3) {
+      text_add(&msg, "failed to run ");
       text_add(&msg, glslang);
-      text_add(&msg, "): install glslang (glslangValidator on PATH), name the compiler "
-                     "with GLSLANG=, or compile the kernel when the program is built "
-                     "(GPU_KERNEL_PRECOMPILE; see the README)");
-      if (log && *log) {
+      text_add(&msg, ": ");
+      text_add(&msg, strerror(err));
+      if (log.text && *log.text) {
         text_add(&msg, "\n");
-        text_add(&msg, (const char *)log);
+        text_add(&msg, log.text);
       }
+    } else if (WIFSIGNALED(status)) {
+      if (log.text && *log.text) {
+        text_add(&msg, log.text);
+        text_add(&msg, "\n");
+      }
+      char sigmsg[64];
+      snprintf(sigmsg, sizeof(sigmsg), "glslangValidator terminated by signal %d",
+               WTERMSIG(status));
+      text_add(&msg, sigmsg);
+    } else if (log.text && *log.text) {
+      msg = log;
+      log.text = NULL;
+      log.length = log.room = 0;
     } else {
-      text_add(&msg, log ? (const char *)log
-        : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+      text_add(&msg, "glslangValidator failed (is it on PATH? override with GLSLANG=)");
     }
-    free(log);
+    free(log.text);
     remove(comp_path);
-    remove(log_path);
     remove(spv_path);
+    free(comp_path);
+    free(spv_path);
     compile_fail_text(GPU_CORE_COMPILE, &msg);
     return NULL;
   }
 
+  free(log.text);
   uint8_t *spv = read_file(spv_path, size);
   remove(comp_path);
-  remove(log_path);
   remove(spv_path);
+  free(comp_path);
+  free(spv_path);
   if (!spv) {
     compile_failf(GPU_CORE_COMPILE,
       "glslangValidator reported success but its SPIR-V output could not be read");
