@@ -285,7 +285,9 @@ they return a Float, also for integer arrays. So an integer block still wraps at
 before the sum: `a.sum { |x| x * x }` over a `GPU::Int32` holding 65536 adds 0. Write
 `a.sum { |x| float(x) * float(x) }` for the product as a float. `a.dot(b)` is written
 that way (`float(x) * float(y)`), so the dot product of integer arrays does not wrap; it
-has float32's precision. `a.sum` without a block is mruby-gpu-narray's, and exact.
+has float32's precision. `a.sum` without a block is mruby-gpu-narray's (over every
+element it is exact), and gets the arguments given, such as the `axis:` that
+mruby-gpu-narray#16 asks for. With a block, `sum` takes no arguments.
 
 **The element's index** comes from three methods of the block's context:
 
