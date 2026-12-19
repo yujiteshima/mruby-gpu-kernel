@@ -133,6 +133,15 @@ long gpu_kn_dtypes_add_out(int64_t dtype);
  * lists first, whether compilation succeeds or not. */
 gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce, int64_t shape);
 
+/* Axis-reduction variant of gpu_kn_compile_ex(): compiles a kernel that
+ * reduces along `axis` (negative counts from the last dimension) into a
+ * float32 output array missing that dimension (or a scalar Float for 1-D).
+ * Push constants carry (m, len, inner), plus the 6 shape words when `shape`
+ * is non-zero. Requires `reduce` in GPU_KN_REDUCE_SUM..GPU_KN_REDUCE_MAX and
+ * exactly one FLOAT32 output dtype staged. Clears the staged lists first. */
+gpu_kernel *gpu_kn_compile_axis_ex(const char *glsl, size_t glsl_size, int64_t reduce,
+                                   int64_t axis, int64_t shape);
+
 /* The same for a kernel of GPU.fuse: `arrays` arrays (1 to
  * GPU_KN_FUSE_MAX_ARGS), `words` 32-bit words of push constants (1 to
  * GPU_KN_FUSE_MAX_WORDS), and the output dtypes staged with
@@ -142,8 +151,8 @@ gpu_kernel *gpu_kn_compile_fused_ex(const char *glsl, size_t glsl_size, int64_t 
                                     int64_t words);
 
 /* The whole message of the last failure of gpu_kn_compile(),
- * gpu_kn_compile_ex(), gpu_kn_compile_fused(), gpu_kn_compile_fused_ex(), or
- * gpu_kn_compile_raw(), "" before there was one.
+ * gpu_kn_compile_ex(), gpu_kn_compile_axis_ex(), gpu_kn_compile_fused(),
+ * gpu_kn_compile_fused_ex(), or gpu_kn_compile_raw(), "" before there was one.
  * The last-error record holds its first GPU_CORE_MESSAGE_SIZE - 1 bytes, and
  * glslangValidator's output, which the message carries, can be longer: a
  * binding raises GPU::CompileError with this text when the record's is cut. */
@@ -158,6 +167,8 @@ void gpu_kn_release(gpu_kernel *k);
 long gpu_kn_inputs(const gpu_kernel *k);        /* input arrays (or buffer count for GPU::RawKernel) */
 long gpu_kn_outputs(const gpu_kernel *k);       /* output arrays (1 for reduce, 0 for GPU::RawKernel) */
 long gpu_kn_reduce(const gpu_kernel *k);        /* a GPU_KN_REDUCE_ code */
+long gpu_kn_has_axis(const gpu_kernel *k);      /* 1 for an axis reduction */
+int64_t gpu_kn_axis(const gpu_kernel *k);       /* axis when gpu_kn_has_axis(k) is 1, else 0 */
 long gpu_kn_fused(const gpu_kernel *k);         /* 1 for a kernel of GPU.fuse */
 long gpu_kn_raw(const gpu_kernel *k);           /* 1 for a kernel of GPU::RawKernel */
 long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input i (not for GPU.fuse / GPU::RawKernel) */
@@ -215,6 +226,11 @@ long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, d
 void gpu_kn_call_args_reset(void);
 long gpu_kn_call_args_add(gpu_core_buffer *buf);
 long gpu_kn_call_check_arrays(const gpu_kernel *k);
+/* Validate k's axis against the first staged input buffer's rank (call after
+ * gpu_kn_call_check_arrays()). Returns 0 for an array output, 1 when ndim == 1
+ * and axis is 0 or -1 (caller returns a scalar Float), or -1 on error
+ * (GPU_CORE_INDEX for out-of-bounds axis, GPU_CORE_ARGUMENT for bad args). */
+long gpu_kn_call_check_axis(const gpu_kernel *k);
 long gpu_kn_call_check_variant(const gpu_kernel *k, int64_t inputs, int64_t outputs);
 long gpu_kn_call_ex(gpu_kernel *k);
 long gpu_kn_call_reduce_ex(gpu_kernel *k, double *out);

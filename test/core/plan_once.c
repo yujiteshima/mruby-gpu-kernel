@@ -134,6 +134,38 @@ int main(void) {
         gpu_core_last_error_kind() == GPU_CORE_RUNTIME &&
         strcmp(gpu_kn_fuse_signature(), "") == 0);
   check("take_output on empty list returns NULL", gpu_kn_take_output(0) == NULL);
+
+  /* Axis reduction validation paths that need no device. */
+  gpu_kn_dtypes_reset();
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  check("compile_axis_ex with REDUCE_NONE fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_axis_ex("", 0, GPU_KN_REDUCE_NONE, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_INT32);
+  check("compile_axis_ex with non-float32 output fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_axis_ex("", 0, GPU_KN_REDUCE_SUM, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  check("compile_axis_ex with multiple outputs fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_axis_ex("", 0, GPU_KN_REDUCE_SUM, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  check("compile_axis_ex with NULL source fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_axis_ex(NULL, 0, GPU_KN_REDUCE_SUM, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("compile_axis_ex clears staged dtypes even on failure",
+        gpu_kn_compile_axis_ex("", 0, GPU_KN_REDUCE_SUM, 0, 0) == NULL &&
+        strstr(gpu_core_last_error_message(), "at least 1 input") != NULL);
+  check("gpu_kn_has_axis(NULL) and gpu_kn_axis(NULL) are 0",
+        gpu_kn_has_axis(NULL) == 0 && gpu_kn_axis(NULL) == 0);
+  check("call_check_axis rejects NULL kernel",
+        gpu_kn_call_check_axis(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+
   gpu_kn_outputs_reset();
   gpu_kn_call_args_reset();
   gpu_kn_args_reset();

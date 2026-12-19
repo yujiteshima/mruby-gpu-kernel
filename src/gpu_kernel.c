@@ -159,6 +159,32 @@ static mrb_value kernel_s_compile_ex(mrb_state *mrb, mrb_value self) {
   return kernel_adopt(mrb, obj, k, src, src_len);
 }
 
+/* GPU::Kernel.compile_axis_ex(glsl_source, in_dtypes, reduce_code, axis,
+ *                             shape = 0) -> GPU::Kernel */
+static mrb_value kernel_s_compile_axis_ex(mrb_state *mrb, mrb_value self) {
+  const char *src;
+  mrb_int src_len, reduce, axis, shape = 0;
+  mrb_value in_ary;
+  mrb_get_args(mrb, "sAii|i", &src, &src_len, &in_ary, &reduce, &axis, &shape);
+  gpu_kn_dtypes_reset();
+  stage_dtype_array(mrb, in_ary, 0, "compile_axis_ex in_dtypes");
+  if (gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32) != 0) {
+    gpu_kn_dtypes_reset();
+    gpu_mrb_raise_last(mrb);
+  }
+  struct RData *obj = mrb_data_object_alloc(mrb, mrb_class_ptr(self), NULL, NULL);
+  gpu_kernel *k = gpu_kn_compile_axis_ex(src, (size_t)src_len, (int64_t)reduce,
+                                         (int64_t)axis, (int64_t)shape);
+  if (!k) raise_compile_failure(mrb);
+  return kernel_adopt(mrb, obj, k, src, src_len);
+}
+
+/* kernel.axis -> Integer or nil (for axis reduction kernels). */
+static mrb_value kernel_axis(mrb_state *mrb, mrb_value self) {
+  gpu_kernel *k = kernel_get(mrb, self);
+  return gpu_kn_has_axis(k) ? mrb_int_value(mrb, (mrb_int)gpu_kn_axis(k)) : mrb_nil_value();
+}
+
 /* GPU::Kernel.compile_fused_ex(glsl_source, arrays, words, out_dtypes) ->
  * GPU::Kernel, for multi-output GPU::Fused#specialize. */
 static mrb_value kernel_s_compile_fused_ex(mrb_state *mrb, mrb_value self) {
@@ -290,11 +316,47 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
   /* One shape; and a kernel reads its inputs as the dtypes it was compiled
    * for. For other arrays the Ruby side compiles the block again, and keeps
    * that kernel in @variants, which is also what keeps it alive here. */
+  const long has_axis = gpu_kn_has_axis(k);
+  const int64_t orig_axis = gpu_kn_axis(k);
+  const long orig_reduce = gpu_kn_reduce(k);
   stage_call_inputs(mrb, args_ary, argc);
   const long needs_variant = gpu_kn_call_check_arrays(k);
   if (needs_variant < 0) {
     gpu_kn_call_args_reset();
     gpu_mrb_raise_last(mrb);
+  }
+  if (has_axis) {
+    const long is_scalar = gpu_kn_call_check_axis(k);
+    if (is_scalar < 0) {
+      gpu_kn_call_args_reset();
+      gpu_mrb_raise_last(mrb);
+    }
+    if (is_scalar) {
+      gpu_kn_call_args_reset();
+      if (!mrb_nil_p(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@tree")))) {
+        return mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "reduce_all"), 1, &args_ary);
+      }
+      /* Raw GLSL axis kernel without a Ruby tree: run with m=1 and read back
+       * the single float32 element. */
+      stage_call_inputs(mrb, args_ary, argc);
+      gpu_mrb_collect_for(mrb);
+      long nout = gpu_kn_call_ex(k);
+      if (nout < 0) gpu_mrb_raise_last(mrb);
+      gpu_core_buffer *out = gpu_kn_take_output(0);
+      if (!out) {
+        gpu_kn_outputs_reset();
+        mrb_raise(mrb, E_RUNTIME_ERROR, "GPU kernel output buffer missing");
+      }
+      const float *pm = (const float *)gpu_core_buffer_map(out);
+      if (!pm) {
+        gpu_core_buffer_release(out);
+        gpu_mrb_raise_last(mrb);
+      }
+      double val = (double)pm[0];
+      gpu_core_buffer_unmap(out);
+      gpu_core_buffer_release(out);
+      return mrb_float_value(mrb, (mrb_float)val);
+    }
   }
   if (needs_variant) {
     mrb_value codes_ary = mrb_ary_new_capa(mrb, argc);
@@ -309,13 +371,19 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     /* Re-stage after running Ruby: #variant may have called another kernel. */
     stage_call_inputs(mrb, args_ary, argc);
     if (gpu_kn_call_check_variant(k, inputs, outputs) != 0 ||
-        gpu_kn_call_check_arrays(k) != 0) {
+        gpu_kn_call_check_arrays(k) != 0 ||
+        (has_axis && gpu_kn_call_check_axis(k) != 0)) {
       gpu_kn_call_args_reset();
       gpu_mrb_raise_last(mrb);
     }
+    if (gpu_kn_has_axis(k) != has_axis ||
+        (has_axis && (gpu_kn_axis(k) != orig_axis || gpu_kn_reduce(k) != orig_reduce))) {
+      gpu_kn_call_args_reset();
+      mrb_raise(mrb, E_RUNTIME_ERROR, "GPU::Kernel#variant returned a kernel for another reduction");
+    }
   }
 
-  if (gpu_kn_reduce(k) == GPU_KN_REDUCE_NONE) {
+  if (gpu_kn_reduce(k) == GPU_KN_REDUCE_NONE || has_axis) {
     /* Look up classes and allocate the return Array before creating buffers:
      * nothing may raise between gpu_kn_call_ex() and wrapping its outputs. */
     mrb_value classes = lookup_output_classes(mrb, k, outputs);
@@ -741,7 +809,9 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   MRB_SET_INSTANCE_TT(kernel, MRB_TT_CDATA);
   mrb_define_class_method(mrb, kernel, "compile", kernel_s_compile, MRB_ARGS_ARG(3, 3));
   mrb_define_class_method(mrb, kernel, "compile_ex", kernel_s_compile_ex, MRB_ARGS_ARG(3, 2));
+  mrb_define_class_method(mrb, kernel, "compile_axis_ex", kernel_s_compile_axis_ex, MRB_ARGS_ARG(4, 1));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
+  mrb_define_method(mrb, kernel, "axis", kernel_axis, MRB_ARGS_NONE());
   mrb_define_method(mrb, kernel, "outputs", kernel_outputs, MRB_ARGS_NONE());
   mrb_define_method(mrb, kernel, "out_dtypes", kernel_out_dtypes, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));

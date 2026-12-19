@@ -62,7 +62,9 @@ struct gpu_kernel {
   int inputs;        /* input arrays: >= 1, or storage buffers for GPU::RawKernel */
   int outputs;       /* output arrays: >= 1 (1 for reduce, 0 for GPU::RawKernel) */
   int reduce;        /* GPU_KN_REDUCE_NONE for element-wise, else how partials combine */
-  int words;         /* 32-bit words of push constants: 1, 7 with the shape, or what GPU.fuse / GPU::RawKernel needs */
+  int has_axis;      /* 1 for an axis reduction (dispatched via gpu_kn_call_ex) */
+  int64_t axis;      /* axis (negative counts from the last dimension) when has_axis == 1 */
+  int words;         /* 32-bit words of push constants: 1, 7 with shape, 3/9 for axis reduce, or fuse/raw */
   int fused;         /* compiled for GPU.fuse: dispatched by gpu_kn_fuse_call* */
   int raw;           /* compiled for GPU::RawKernel: dispatched by gpu_kn_raw_call() */
   int shape;         /* the block reads index(d): the push constants carry the shape */
@@ -82,8 +84,12 @@ static long kn_out_dtype(const gpu_kernel *k, int i) {
 }
 
 /* Push constants of a kernel whose block reads index(d): n, then s0, s1, e1,
- * s2, e2, e3 (GPU::Kernel.coordinates in mrblib/gpu_kernel.rb). */
+ * s2, e2, e3 (GPU::Kernel.coordinates in mrblib/gpu_kernel.rb).
+ * Axis reductions carry (m, len, inner), plus the same 6 shape words when
+ * the block reads index(d). */
 #define KN_SHAPE_WORDS 7
+#define KN_AXIS_WORDS 3
+#define KN_AXIS_SHAPE_WORDS 9
 
 /* UInt8 and UInt16 are packed into 32-bit words, and one thread writes one
  * whole word: this many elements. */
@@ -702,7 +708,9 @@ gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, i
                              shape ? 1 : 0);
 }
 
-gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce, int64_t shape) {
+static gpu_kernel *compile_staged_normal(const char *func, const char *glsl, size_t glsl_size,
+                                         int64_t reduce, int has_axis, int64_t axis,
+                                         int64_t shape) {
   const size_t n_in = stage_in_count;
   const size_t n_out = stage_out_count;
   long stack_in[16], stack_out[16];
@@ -734,7 +742,7 @@ gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce
   gpu_kn_dtypes_reset();
 
   if (!glsl) {
-    compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile_ex: no GLSL");
+    compile_failf(GPU_CORE_ARGUMENT, "%s: no GLSL", func);
     goto out;
   }
   if (n_in < 1 || n_in > INT32_MAX) {
@@ -745,17 +753,45 @@ gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce
     compile_failf(GPU_CORE_ARGUMENT, "a kernel must have at least 1 output, got %zu", n_out);
     goto out;
   }
-  if (reduce < GPU_KN_REDUCE_NONE || reduce > GPU_KN_REDUCE_MAX) {
+  if (has_axis) {
+    if (reduce < GPU_KN_REDUCE_SUM || reduce > GPU_KN_REDUCE_MAX) {
+      compile_failf(GPU_CORE_ARGUMENT, "axis: requires reduce: :sum, :min or :max");
+      goto out;
+    }
+    if (n_out != 1) {
+      compile_failf(GPU_CORE_ARGUMENT, "reduce: supports a single output expression, got %zu", n_out);
+      goto out;
+    }
+    if (out_d[0] != GPU_CORE_DTYPE_FLOAT32) {
+      compile_failf(GPU_CORE_ARGUMENT,
+        "axis reduction output must be float32 (got dtype code %ld)", out_d[0]);
+      goto out;
+    }
+  } else if (reduce < GPU_KN_REDUCE_NONE || reduce > GPU_KN_REDUCE_MAX) {
     compile_failf(GPU_CORE_ARGUMENT, "unknown reduction code %lld", (long long)reduce);
     goto out;
   }
+  const int words = has_axis ? (shape ? KN_AXIS_SHAPE_WORDS : KN_AXIS_WORDS)
+                             : (shape ? KN_SHAPE_WORDS : 1);
   k = compile_kernel_full(glsl, glsl_size, (int)n_in, (int)n_out, (int)reduce,
-                          shape ? KN_SHAPE_WORDS : 1, KN_KIND_NORMAL, in_d, out_d,
-                          shape ? 1 : 0);
+                          words, KN_KIND_NORMAL, in_d, out_d, shape ? 1 : 0);
+  if (k && has_axis) {
+    k->has_axis = 1;
+    k->axis = axis;
+  }
 out:
   free(heap_in);
   free(heap_out);
   return k;
+}
+
+gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce, int64_t shape) {
+  return compile_staged_normal("gpu_kn_compile_ex", glsl, glsl_size, reduce, 0, 0, shape);
+}
+
+gpu_kernel *gpu_kn_compile_axis_ex(const char *glsl, size_t glsl_size, int64_t reduce,
+                                   int64_t axis, int64_t shape) {
+  return compile_staged_normal("gpu_kn_compile_axis_ex", glsl, glsl_size, reduce, 1, axis, shape);
 }
 
 gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arrays,
@@ -868,6 +904,8 @@ void gpu_kn_release(gpu_kernel *k) {
 long gpu_kn_inputs(const gpu_kernel *k)      { return k ? k->inputs : 0; }
 long gpu_kn_outputs(const gpu_kernel *k)     { return k ? k->outputs : 0; }
 long gpu_kn_reduce(const gpu_kernel *k)      { return k ? k->reduce : 0; }
+long gpu_kn_has_axis(const gpu_kernel *k)    { return k ? k->has_axis : 0; }
+int64_t gpu_kn_axis(const gpu_kernel *k)     { return k && k->has_axis ? k->axis : 0; }
 long gpu_kn_fused(const gpu_kernel *k)       { return k ? k->fused : 0; }
 long gpu_kn_raw(const gpu_kernel *k)         { return k ? k->raw : 0; }
 long gpu_kn_out_dtype(const gpu_kernel *k)   { return gpu_kn_out_dtype_at(k, 0); }
@@ -980,10 +1018,37 @@ long gpu_kn_check_arrays(const gpu_kernel *k, const gpu_core_buffer *a, const gp
 long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_buffer *a,
                           const gpu_core_buffer *b) {
   if (!k || !a || (inputs == 2 && !b) || inputs < 1 || inputs > 2 || k->fused || k->raw ||
-      k->inputs != inputs || k->outputs != 1 ||
+      k->has_axis || k->inputs != inputs || k->outputs != 1 ||
       gpu_core_buffer_dtype(a) != kn_in_dtype(k, 0) ||
       (inputs == 2 && gpu_core_buffer_dtype(b) != kn_in_dtype(k, 1))) {
     return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
+  }
+  return 0;
+}
+
+/* Fill the 6 shape push-constant words (s0, s1, e1, s2, e2, e3) from `buf`,
+ * padded on the right with 1 to GPU_CORE_MAX_DIMS dimensions. */
+static void fill_shape_words(const gpu_core_buffer *buf, uint32_t out_words[6]) {
+  const long ndim = gpu_core_buffer_ndim(buf);
+  uint32_t e[GPU_CORE_MAX_DIMS];
+  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+    e[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, d) : 1;
+  }
+  out_words[5] = e[3];                 /* e3 */
+  out_words[4] = e[2];                 /* e2 */
+  out_words[3] = e[3];                 /* s2 */
+  out_words[2] = e[1];                 /* e1 */
+  out_words[1] = e[2] * e[3];          /* s1 */
+  out_words[0] = e[1] * e[2] * e[3];   /* s0 */
+}
+
+static long check_input_bytes(const gpu_kernel *k, gpu_core_buffer *const *in, uint32_t n) {
+  for (int i = 0; i < k->inputs; i++) {
+    size_t need = (size_t)n * gpu_core_dtype_size(kn_in_dtype(k, i));
+    if (gpu_core_buffer_size(in[i]) < need) {
+      return gpu_core_fail(GPU_CORE_SHAPE, "argument %d holds %lld bytes and the kernel reads %lld",
+                           i + 1, (long long)gpu_core_buffer_size(in[i]), (long long)need);
+    }
   }
   return 0;
 }
@@ -995,32 +1060,12 @@ long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_bu
  * the device. */
 static long prepare_call_n(const gpu_kernel *k, gpu_core_buffer *const *in, uint32_t n,
                            uint32_t pc[KN_SHAPE_WORDS]) {
-  for (int i = 0; i < k->inputs; i++) {
-    size_t need = (size_t)n * gpu_core_dtype_size(kn_in_dtype(k, i));
-    if (gpu_core_buffer_size(in[i]) < need) {
-      return gpu_core_fail(GPU_CORE_SHAPE, "argument %d holds %lld bytes and the kernel reads %lld",
-                           i + 1, (long long)gpu_core_buffer_size(in[i]), (long long)need);
-    }
-  }
+  if (check_input_bytes(k, in, n) != 0) return -1;
   if (gpu_core_start() != 0) return -1;
 
   memset(pc, 0, KN_SHAPE_WORDS * sizeof(uint32_t));
   pc[0] = n;
-  if (k->shape) {
-    /* The shape padded on the right with 1: e1, e2, e3, and the elements one
-     * step in each dimension covers: s0, s1, s2. */
-    const long ndim = gpu_core_buffer_ndim(in[0]);
-    uint32_t e[GPU_CORE_MAX_DIMS];
-    for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) {
-      e[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(in[0], d) : 1;
-    }
-    pc[6] = e[3];
-    pc[5] = e[2];
-    pc[4] = e[3];                 /* s2 */
-    pc[3] = e[1];
-    pc[2] = e[2] * e[3];          /* s1 */
-    pc[1] = e[1] * e[2] * e[3];   /* s0 */
-  }
+  if (k->shape) fill_shape_words(in[0], &pc[1]);
   return 0;
 }
 
@@ -1239,11 +1284,12 @@ static long run_reduce(gpu_kernel *k, gpu_core_buffer *const *in, double *out) {
 long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, double *out) {
   if (check_inputs("gpu_kn_call_reduce", k, a, b) != 0) return -1;
   if (!out) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: no place for the result");
-  if (k->fused || k->raw || k->reduce == GPU_KN_REDUCE_NONE) {
+  if (k->fused || k->raw || k->reduce == GPU_KN_REDUCE_NONE || k->has_axis) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: this kernel is %s",
                          k->fused ? "GPU.fuse's (gpu_kn_fuse_call)"
                          : k->raw ? "GPU::RawKernel's (gpu_kn_raw_call)"
-                                  : "element-wise (gpu_kn_call)");
+                         : k->has_axis ? "an axis reduction (gpu_kn_call_ex)"
+                                       : "element-wise (gpu_kn_call)");
   }
   gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
   return run_reduce(k, in, out);
@@ -1298,6 +1344,75 @@ long gpu_kn_call_check_variant(const gpu_kernel *k, int64_t inputs, int64_t outp
   return 0;
 }
 
+long gpu_kn_call_check_axis(const gpu_kernel *k) {
+  if (!k) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_check_axis: no kernel");
+  if (!k->has_axis) return 0;
+  if (call_argc < 1 || !call_bufs[0]) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_check_axis: no input buffer");
+  }
+  const long ndim = gpu_core_buffer_ndim(call_bufs[0]);
+  const int64_t axis_k = k->axis < 0 ? k->axis + ndim : k->axis;
+  if (axis_k < 0 || axis_k >= ndim) {
+    return gpu_core_fail(GPU_CORE_INDEX,
+      "axis %lld is out of bounds for an array of %ld dimension%s",
+      (long long)k->axis, ndim, ndim == 1 ? "" : "s");
+  }
+  return ndim == 1 ? 1 : 0;
+}
+
+static long dispatch_axis(gpu_kernel *k, gpu_core_buffer *const *in) {
+  const long ndim = gpu_core_buffer_ndim(in[0]);
+  const int64_t axis_k = k->axis < 0 ? k->axis + ndim : k->axis;
+  if (axis_k < 0 || axis_k >= ndim) {
+    return gpu_core_fail(GPU_CORE_INDEX,
+      "axis %lld is out of bounds for an array of %ld dimension%s",
+      (long long)k->axis, ndim, ndim == 1 ? "" : "s");
+  }
+  const uint32_t n = (uint32_t)gpu_core_buffer_count(in[0]);
+  if (check_input_bytes(k, in, n) != 0) return -1;
+
+  uint32_t outer = 1, len = 1, inner = 1;
+  uint32_t rshape[GPU_CORE_MAX_DIMS] = { 0, 0, 0, 0 };
+  uint32_t rndim = 0;
+  for (long d = 0; d < ndim; d++) {
+    const uint32_t ext = (uint32_t)gpu_core_buffer_dim(in[0], d);
+    if (d < axis_k) outer *= ext;
+    else if (d == axis_k) len = ext;
+    else inner *= ext;
+    if (d != axis_k) rshape[rndim++] = ext;
+  }
+  if (rndim == 0) rshape[rndim++] = 1;
+  if (len == 0 && (k->reduce == GPU_KN_REDUCE_MIN || k->reduce == GPU_KN_REDUCE_MAX)) {
+    char sa[KN_SHAPE_TEXT];
+    return gpu_core_fail(GPU_CORE_SHAPE,
+      "%s needs an element along axis %lld, and shape %s has none",
+      k->reduce == GPU_KN_REDUCE_MIN ? "min" : "max", (long long)axis_k, shape_text(sa, in[0]));
+  }
+  if (gpu_core_start() != 0) return -1;
+
+  const uint32_t m = outer * inner;
+  if (m == 0) {
+    if (reserve_outputs(1) != 0) return -1;
+    gpu_core_buffer *out_buf = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE,
+                                                      GPU_CORE_DTYPE_FLOAT32, rndim,
+                                                      rshape[0], rshape[1], rshape[2], rshape[3]);
+    if (!out_buf) return -1;
+    result_bufs[0] = out_buf;
+    result_count = 1;
+    return 1;
+  }
+
+  uint32_t pc[KN_AXIS_SHAPE_WORDS];
+  memset(pc, 0, sizeof(pc));
+  pc[0] = m;
+  pc[1] = len;
+  pc[2] = inner;
+  if (k->shape) fill_shape_words(in[0], &pc[KN_AXIS_WORDS]);
+
+  return dispatch_multi_outputs(k, in, rndim, rshape, m, pc,
+                                (uint32_t)k->words * sizeof(uint32_t), "kernel");
+}
+
 long gpu_kn_call_ex(gpu_kernel *k) {
   gpu_core_buffer *stack_in[16];
   gpu_core_buffer **in = stack_in;
@@ -1322,7 +1437,7 @@ long gpu_kn_call_ex(gpu_kernel *k) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_ex: no kernel");
     goto out;
   }
-  if (k->fused || k->raw || k->reduce != GPU_KN_REDUCE_NONE) {
+  if (k->fused || k->raw || (k->reduce != GPU_KN_REDUCE_NONE && !k->has_axis)) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_ex: this kernel is %s",
                   k->fused ? "GPU.fuse's (gpu_kn_fuse_call)"
                   : k->raw ? "GPU::RawKernel's (gpu_kn_raw_call)"
@@ -1332,6 +1447,10 @@ long gpu_kn_call_ex(gpu_kernel *k) {
   if (argc != (size_t)k->inputs) {
     gpu_core_fail(GPU_CORE_ARGUMENT,
       "gpu_kn_call_ex: this kernel takes %d array(s), got %zu", k->inputs, argc);
+    goto out;
+  }
+  if (k->has_axis) {
+    rc = dispatch_axis(k, in);
     goto out;
   }
   const uint32_t n = (uint32_t)gpu_core_buffer_count(in[0]);
@@ -1374,11 +1493,12 @@ long gpu_kn_call_reduce_ex(gpu_kernel *k, double *out) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce_ex: no place for the result");
     goto done;
   }
-  if (k->fused || k->raw || k->reduce == GPU_KN_REDUCE_NONE) {
+  if (k->fused || k->raw || k->reduce == GPU_KN_REDUCE_NONE || k->has_axis) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce_ex: this kernel is %s",
                   k->fused ? "GPU.fuse's (gpu_kn_fuse_call)"
                   : k->raw ? "GPU::RawKernel's (gpu_kn_raw_call)"
-                           : "element-wise (gpu_kn_call_ex)");
+                  : k->has_axis ? "an axis reduction (gpu_kn_call_ex)"
+                                : "element-wise (gpu_kn_call_ex)");
     goto done;
   }
   if (argc != (size_t)k->inputs) {

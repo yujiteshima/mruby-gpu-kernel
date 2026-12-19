@@ -88,6 +88,7 @@ void main() {
 a.map { |x| x * 2 + 1 }              # trace, compile, run -> a new GPU::SFloat
 a.map2(b) { |x, y| x * y + 1 }       # two inputs, one dispatch
 a.sum { |x| x * 2 + 1 }              # expression + reduction in one dispatch -> Float
+a.sum(axis: 0) { |x| x * 2 + 1 }     # reduction along an axis -> GPU::SFloat (Float for 1-D)
 a.dot(b)                             # inner product, one dispatch -> Float
 
 k = GPU.kernel { |x| x * 2 }         # a reusable kernel; identical source compiles once
@@ -95,11 +96,13 @@ k = GPU.kernel { |x, y| x - y }      # two inputs, from the block's arity (or ar
 k = GPU.kernel { |a, b, c| a * b + c }              # 3 or more inputs, up to the device limit
 k = GPU.kernel { |a, b, c| [a + b, b * c] }         # multiple outputs -> returns [out0, out1]
 k = GPU.kernel(reduce: :sum) { |x, y| x * y }   # :sum, :min or :max; #call returns a Float
+k = GPU.kernel(reduce: :sum, axis: 0) { |x| x } # reduces along axis -> GPU::SFloat (Float for 1-D)
 k.call(a)                            # or k.call(a, b, c, ...)
 k.glsl                               # the exact GLSL that was compiled
 k.inputs                             # number of input arrays (1, 2, 3, ...)
 k.outputs                            # number of output arrays (1, 2, 3, ...)
 k.reduce                             # nil, :sum, :min or :max
+k.axis                               # nil or the reduction axis Integer
 k = GPU.kernel(dtypes: GPU::UInt8) { |x| x + 1 }   # compiled for that dtype at once
 k.dtypes                             # input dtype codes it was compiled for, e.g. [1]
 k.out_dtypes                         # output dtype codes, e.g. [1] or [0, 1]
@@ -293,13 +296,15 @@ imaginary parts would be separate elements. Take `#real` or `#magnitude` first.
 
 **Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` compute the
 block's value for each element as `map` would, convert it to a float and sum the floats;
-they return a Float, also for integer arrays. So an integer block still wraps at 32 bits
+they return a Float (or a `GPU::SFloat` without the reduced axis when `axis:` is set on
+a 2-D to 4-D array), also for integer arrays. So an integer block still wraps at 32 bits
 before the sum: `a.sum { |x| x * x }` over a `GPU::Int32` holding 65536 adds 0. Write
 `a.sum { |x| float(x) * float(x) }` for the product as a float. `a.dot(b)` is written
 that way (`float(x) * float(y)`), so the dot product of integer arrays does not wrap; it
 has float32's precision. `a.sum` without a block is mruby-gpu-narray's (over every
-element it is exact), and gets the arguments given, such as the `axis:` that
-mruby-gpu-narray#16 asks for. With a block, `sum` takes no arguments.
+element it is exact), and receives all arguments unchanged (such as `axis:`). With a
+block, `sum` accepts only `axis:` (an `Integer` or `nil`; negative counts from the last
+dimension, out-of-bounds raises `IndexError`, and non-Integer/non-nil raises `TypeError`).
 
 **The element's index** comes from three methods of the block's context:
 
@@ -448,6 +453,17 @@ element and reduce inside the same shader: a tree reduction in workgroup shared 
 one partial per 256-element workgroup, and the partials combined on the host in double
 precision -- the same arrangement as the base gem's `#sum`. Compared with
 `a.map { }.sum` that is one dispatch instead of two and no intermediate array.
+
+Pass `axis:` to reduce along one axis (matching `cupy.ReductionKernel`'s `axis`), e.g.
+`a.sum(axis: 0) { |x| x * x }` or `GPU.kernel(reduce: :max, axis: -1) { |x, y| x + y }`.
+Each thread owns one output element (`outer * inner`) and loops along the reduced axis
+using push constants `(m, len, inner)` (plus shape words if `index(d)` / `row` / `col`
+is read), returning a `GPU::SFloat` without that axis — or a scalar `Float` for a 1-D
+array along `axis: 0` or `-1` (matching NumPy and `mruby-gpu-narray`). Negative axes wrap
+from the end; out-of-bounds axes raise `IndexError`; non-Integer/non-nil axes raise
+`TypeError`; `axis:` without `reduce:` or with multi-output arrays raises `ArgumentError`.
+Reducing an empty axis (`extent == 0`) yields `0.0` for `:sum` and raises
+`GPU::ShapeError` for `:min` and `:max`.
 
 ### Raw GLSL kernels (`GPU::RawKernel`)
 
