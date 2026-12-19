@@ -69,6 +69,10 @@ long gpu_kn_check_core(void);
 
 typedef struct gpu_kernel gpu_kernel;
 
+/* Query the device's storage-buffer limit per shader stage (starts the
+ * device if needed). Returns -1 on failure. */
+int64_t gpu_kn_max_storage_buffers(void);
+
 /* How a reduction combines its partials: GPU::Kernel::REDUCE's codes. */
 enum { GPU_KN_REDUCE_NONE = 0, GPU_KN_REDUCE_SUM, GPU_KN_REDUCE_MIN, GPU_KN_REDUCE_MAX };
 
@@ -115,8 +119,31 @@ gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arr
 gpu_kernel *gpu_kn_compile_raw(const char *glsl, size_t glsl_size, int64_t buffers,
                                int64_t push_constant_size);
 
+/* Stage input and output dtypes for gpu_kn_compile_ex() /
+ * gpu_kn_compile_fused_ex(). Plain C lists so Spinel's FFI can specify any
+ * number of inputs and outputs without passing pointer arrays. Lists grow as
+ * needed and are cleared at the start of compile (and by reset). */
+void gpu_kn_dtypes_reset(void);
+long gpu_kn_dtypes_add_in(int64_t dtype);
+long gpu_kn_dtypes_add_out(int64_t dtype);
+
+/* Compile a kernel with the staged input and output dtypes (at least 1 input,
+ * at least 1 output, exactly 1 output for reductions, and
+ * inputs + outputs <= gpu_core_max_storage_buffers()). Clears the staged
+ * lists first, whether compilation succeeds or not. */
+gpu_kernel *gpu_kn_compile_ex(const char *glsl, size_t glsl_size, int64_t reduce, int64_t shape);
+
+/* The same for a kernel of GPU.fuse: `arrays` arrays (1 to
+ * GPU_KN_FUSE_MAX_ARGS), `words` 32-bit words of push constants (1 to
+ * GPU_KN_FUSE_MAX_WORDS), and the output dtypes staged with
+ * gpu_kn_dtypes_add_out() (at least 1, and arrays + outputs <= device limit).
+ * Clears the staged lists first. */
+gpu_kernel *gpu_kn_compile_fused_ex(const char *glsl, size_t glsl_size, int64_t arrays,
+                                    int64_t words);
+
 /* The whole message of the last failure of gpu_kn_compile(),
- * gpu_kn_compile_fused(), or gpu_kn_compile_raw(), "" before there was one.
+ * gpu_kn_compile_ex(), gpu_kn_compile_fused(), gpu_kn_compile_fused_ex(), or
+ * gpu_kn_compile_raw(), "" before there was one.
  * The last-error record holds its first GPU_CORE_MESSAGE_SIZE - 1 bytes, and
  * glslangValidator's output, which the message carries, can be longer: a
  * binding raises GPU::CompileError with this text when the record's is cut. */
@@ -128,12 +155,14 @@ const char *gpu_kn_compile_message(void);
 void gpu_kn_release(gpu_kernel *k);
 
 /* What a kernel was compiled with. */
-long gpu_kn_inputs(const gpu_kernel *k);        /* arrays: 1 or 2, or any number for GPU.fuse / GPU::RawKernel */
+long gpu_kn_inputs(const gpu_kernel *k);        /* input arrays (or buffer count for GPU::RawKernel) */
+long gpu_kn_outputs(const gpu_kernel *k);       /* output arrays (1 for reduce, 0 for GPU::RawKernel) */
 long gpu_kn_reduce(const gpu_kernel *k);        /* a GPU_KN_REDUCE_ code */
 long gpu_kn_fused(const gpu_kernel *k);         /* 1 for a kernel of GPU.fuse */
 long gpu_kn_raw(const gpu_kernel *k);           /* 1 for a kernel of GPU::RawKernel */
-long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input 0 or 1 (not for GPU.fuse / GPU::RawKernel) */
-long gpu_kn_out_dtype(const gpu_kernel *k);
+long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input i (not for GPU.fuse / GPU::RawKernel) */
+long gpu_kn_out_dtype(const gpu_kernel *k);     /* output 0 */
+long gpu_kn_out_dtype_at(const gpu_kernel *k, long i); /* output i (not for GPU::RawKernel) */
 long gpu_kn_words(const gpu_kernel *k);         /* 32-bit words of push constants */
 long gpu_kn_push_constant_size(const gpu_kernel *k); /* bytes of push constants */
 long gpu_kn_precompiled(const gpu_kernel *k);   /* 1 when its SPIR-V came from the table */
@@ -172,6 +201,25 @@ gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer 
  * partials are a buffer of the core's, given back before this returns.
  * 0 or -1. */
 long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, double *out);
+
+/* ---- Arbitrary inputs and outputs for GPU::Kernel#call ----
+ *
+ * Like GPU.fuse and GPU::RawKernel, input buffers are staged one at a time so
+ * FFI bindings pass no pointer arrays. Call gpu_kn_call_args_reset() and
+ * gpu_kn_call_args_add() for each input, check with gpu_kn_call_check_arrays()
+ * (and gpu_kn_call_check_variant() after invoking GPU::Kernel#variant, which
+ * may run Ruby so the binding re-stages inputs first), then dispatch with
+ * gpu_kn_call_ex() or gpu_kn_call_reduce_ex(). Output buffers created by
+ * gpu_kn_call_ex() or gpu_kn_fuse_call_ex() are retrieved once each via
+ * gpu_kn_take_output(i), transferring ownership to the caller. */
+void gpu_kn_call_args_reset(void);
+long gpu_kn_call_args_add(gpu_core_buffer *buf);
+long gpu_kn_call_check_arrays(const gpu_kernel *k);
+long gpu_kn_call_check_variant(const gpu_kernel *k, int64_t inputs, int64_t outputs);
+long gpu_kn_call_ex(gpu_kernel *k);
+long gpu_kn_call_reduce_ex(gpu_kernel *k, double *out);
+gpu_core_buffer *gpu_kn_take_output(long i);
+void gpu_kn_outputs_reset(void);
 
 /* ---- GPU.fuse ----
  *
@@ -228,9 +276,10 @@ long gpu_kn_fuse_plan(long coords);
 const char *gpu_kn_fuse_signature(void);
 
 /* Start the device, and check that it binds the last plan's arrays and the
- * result in one shader, and holds its push constants: GPU_CORE_ARGUMENT
+ * result(s) in one shader, and holds its push constants: GPU_CORE_ARGUMENT
  * when not. 0 or -1. */
 long gpu_kn_fuse_check_device(void);
+long gpu_kn_fuse_check_device_ex(int64_t outputs);
 
 /* Dispatch `k`, the kernel of the last plan's signature: a new array of the
  * broadcast shape and the kernel's dtype, which the caller owns, or NULL.
@@ -240,6 +289,12 @@ long gpu_kn_fuse_check_device(void);
  * new plan fails with GPU_CORE_ARGUMENT ("no plan"), and a collection that
  * the call starts (it makes the result) can make plans of its own. */
 gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k);
+
+/* Multi-output counterpart to gpu_kn_fuse_call(): creates k->outputs new
+ * arrays of the broadcast shape, retrievable via gpu_kn_take_output(i).
+ * Takes the plan and empties the arg list first. Returns k->outputs (>= 1),
+ * or -1 on failure. */
+long gpu_kn_fuse_call_ex(gpu_kernel *k);
 
 /* ---- Float literals ----
  *

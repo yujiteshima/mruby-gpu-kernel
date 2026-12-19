@@ -92,19 +92,26 @@ a.dot(b)                             # inner product, one dispatch -> Float
 
 k = GPU.kernel { |x| x * 2 }         # a reusable kernel; identical source compiles once
 k = GPU.kernel { |x, y| x - y }      # two inputs, from the block's arity (or arity: 2)
+k = GPU.kernel { |a, b, c| a * b + c }              # 3 or more inputs, up to the device limit
+k = GPU.kernel { |a, b, c| [a + b, b * c] }         # multiple outputs -> returns [out0, out1]
 k = GPU.kernel(reduce: :sum) { |x, y| x * y }   # :sum, :min or :max; #call returns a Float
-k.call(a)                            # or k.call(a, b)
+k.call(a)                            # or k.call(a, b, c, ...)
 k.glsl                               # the exact GLSL that was compiled
-k.inputs                             # 1 or 2
+k.inputs                             # number of input arrays (1, 2, 3, ...)
+k.outputs                            # number of output arrays (1, 2, 3, ...)
 k.reduce                             # nil, :sum, :min or :max
 k = GPU.kernel(dtypes: GPU::UInt8) { |x| x + 1 }   # compiled for that dtype at once
-k.dtypes                             # the dtype codes it was compiled for, e.g. [1]
+k.dtypes                             # input dtype codes it was compiled for, e.g. [1]
+k.out_dtypes                         # output dtype codes, e.g. [1] or [0, 1]
+GPU::Kernel.max_storage_buffers      # storage-buffer limit per shader stage on this device
 
 GPU.kernel_source { |x| x }          # trace only, no compilation (tests, slides)
 
 f = GPU.fuse { |x, y| x * y + 1 }    # whole arrays and numbers, broadcast; see "GPU.fuse" below
-f.call(a, b)                         # one dispatch -> a new GPU::SFloat of the broadcast shape
+f = GPU.fuse { |a, b, c| [a + b, b * c] }   # multiple outputs, broadcast, one dispatch
+f.call(a, b)                         # one dispatch -> a new array (or Array of arrays)
 f.call(a, 2.5)                       # a number in place of an array
+f.outputs                            # number of output arrays
 f.glsl(a, b)                         # the GLSL that call runs
 
 r = GPU::RawKernel.new(glsl, buffers: 2, push_constants: 4)   # hand-written GLSL; TRUSTED CODE ONLY
@@ -418,16 +425,21 @@ parameters stand for:
 
 | | `a.map { }`, `a.map2(b) { }`, `GPU.kernel { }` | `GPU.fuse { }` |
 |---|---|---|
-| Inputs | one or two arrays of one shape | any number of arrays and numbers |
-| Shapes | the result has the first array's shape | broadcast by NumPy's rules |
-| Reductions | `reduce: :sum`, `:min`, `:max` | none |
+| Inputs | one or more arrays of one shape (up to `max_storage_buffers - outputs`) | up to 16 arrays and numbers (within `max_storage_buffers - outputs`) |
+| Outputs | one expression -> array, or `[e0, e1, ...]` -> Array of arrays | one expression -> array, or `[e0, e1, ...]` -> Array of arrays |
+| Shapes | all inputs share one shape; each output has that shape | broadcast by NumPy's rules |
+| Reductions | `reduce: :sum`, `:min`, `:max` (single output) | none |
 | The block is traced | on every `map`; once for a kept `GPU.kernel` | once, by `GPU.fuse` |
 | Compiled | once for each source, which the dtypes are part of | once for each signature, which the dtypes are part of |
 
 `map` reads best for one array at hand; `GPU.kernel` is the element-wise kernel kept
-for reuse, and the only one with reductions; `GPU.fuse` is for expressions over several
-arrays, where shapes and numbers mix. A `GPU.fuse` call with arrays of one shape runs
-the same shader body as `map2`.
+for reuse, supports arbitrary input and output counts up to the device's storage-buffer
+limit, and is the only one with reductions; `GPU.fuse` is for expressions over several
+arrays, where shapes and numbers mix. Returning an `Array` of traced expressions from
+the block produces multiple output arrays in a single dispatch (each typed independently
+by its expression, including mixed packed `UInt8`/`UInt16` and `Int32`/`SFloat` outputs);
+returning a single expression keeps the single-array return value. A `GPU.fuse` call
+with arrays of one shape runs the same shader body as `map2`.
 
 ### Reductions
 
@@ -500,15 +512,18 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
 
 ### Not yet
 
-One output from traced blocks (use `GPU::RawKernel` for multiple outputs). `map` and
-`GPU.kernel` take at most two inputs and do not broadcast;
-`GPU.fuse` has no reductions, and reductions are float32. In traced blocks, no loop whose
+`map2` and `GPU.kernel` do not broadcast (use `GPU.fuse` to broadcast);
+`GPU.fuse` has no reductions (and takes at most 16 arguments), and reductions take a
+single output expression and compute in float32. The total number of input and output
+arrays in one kernel cannot exceed the device's `maxStorageBuffersPerShaderStage`
+(`GPU::Kernel.max_storage_buffers`, at least 4 in Vulkan); exceeding it raises
+`ArgumentError`. In traced blocks, no loop whose
 count depends on the data, and no indexing into neighbouring elements: a block knows its
 element's index, but reads only that element (use `GPU::RawKernel` for hand-written GLSL
 when you need arbitrary indexing, shared memory, or data-dependent loops). A shader that fails to compile raises
 `GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
 every failure of the device or the driver; the classes are mruby-gpu-runtime's.
-Two arrays of different shapes in `map2` or a two-input `GPU.kernel` (`[2, 3]` with
+Arrays of different shapes in `map2` or a multi-input `GPU.kernel` (`[2, 3]` with
 `[3, 2]` too), and shapes that do not broadcast in `GPU.fuse`, raise `GPU::ShapeError`,
 which is an `ArgumentError`.
 

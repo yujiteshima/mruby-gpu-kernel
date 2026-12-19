@@ -1426,6 +1426,342 @@ end
 GC.start if Object.const_defined?(:GC)
 ok("RawKernel repeated compile/dispatch/GC cleanup")
 
+# ---- three or more inputs and multiple outputs (ElementwiseKernel) ----
+max_bufs = GPU::Kernel.max_storage_buffers
+assert_true("GPU::Kernel.max_storage_buffers is at least Vulkan's guaranteed 4",
+            max_bufs.is_a?(Integer) && max_bufs >= 4, max_bufs.inspect)
+
+# 3, 4, and 5 inputs on GPU.kernel
+k3 = GPU.kernel { |a, b, c| a * b + c }
+assert_true("3-input kernel metadata",
+            k3.inputs == 3 && k3.outputs == 1 && k3.dtypes == [0, 0, 0] && k3.out_dtypes == [0])
+assert_true("3-input kernel uses in0/in1/in2 and result",
+            k3.glsl.include?("float x = in0[idx];") &&
+            k3.glsl.include?("float y = in1[idx];") &&
+            k3.glsl.include?("float z = in2[idx];") &&
+            k3.glsl.include?("result[idx] = ((x * y) + z);"), k3.glsl)
+assert_ary("3-input GPU.kernel",
+           [11.0, 22.0, 33.0, 44.0],
+           k3.call(GPU::SFloat[1, 2, 3, 4], GPU::SFloat[10, 10, 10, 10], GPU::SFloat[1, 2, 3, 4]).to_a)
+assert_true("3-input GPU.kernel is one dispatch",
+            dispatches {
+              k3.call(GPU::SFloat[1, 2], GPU::SFloat[3, 4], GPU::SFloat[5, 6]).to_a
+            } == ["kernel"])
+
+if max_bufs >= 5
+  k4 = GPU.kernel { |a, b, c, d| (a + b) * (c - d) }
+  assert_true("4-input kernel metadata", k4.inputs == 4 && k4.outputs == 1)
+  assert_ary("4-input GPU.kernel (2D shape preserved)",
+             [12.0, 32.0, 60.0, 96.0],
+             k4.call(GPU::SFloat[[1, 2], [3, 4]],
+                     GPU::SFloat[[2, 2], [2, 2]],
+                     GPU::SFloat[[5, 10], [15, 20]],
+                     GPU::SFloat[[1, 2], [3, 4]]).to_a.flatten)
+  assert_true("4-input 2D output shape",
+              k4.call(GPU::SFloat[[1, 2], [3, 4]], GPU::SFloat[[2, 2], [2, 2]],
+                      GPU::SFloat[[5, 10], [15, 20]], GPU::SFloat[[1, 2], [3, 4]]).shape == [2, 2])
+end
+
+if max_bufs >= 6
+  k5 = GPU.kernel(arity: 5) { |*v| v[0] + v[1] * 10 + v[2] * 100 + v[3] * 1000 + v[4] * 10000 }
+  assert_true("5-input kernel metadata", k5.inputs == 5 && k5.outputs == 1)
+  assert_ary("5-input GPU.kernel with explicit arity:",
+             [54321.0, 65432.0],
+             k5.call(GPU::SFloat[1, 2], GPU::SFloat[2, 3], GPU::SFloat[3, 4],
+                     GPU::SFloat[4, 5], GPU::SFloat[5, 6]).to_a)
+  k5_int = GPU.kernel(dtypes: [GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::UInt8, GPU::Int32]) { |a, b, c, d, e|
+    a + b + c + d + e
+  }
+  assert_array("5-input kernel with mixed integer dtypes promotes to Int32", GPU::Int32,
+               [11111, -1],
+               k5_int.call(GPU::UInt8[1, 1], GPU::UInt16[10, 2], GPU::Int32[100, -10],
+                           GPU::UInt8[1000 % 256, 3], GPU::Int32[11000 - (1000 % 256), 3]))
+  assert_near("5-input reduction (reduce: :sum)",
+              15.0 * 3,
+              GPU.kernel(reduce: :sum) { |a, b, c, d, e| a + b + c + d + e }
+                .call(GPU::SFloat[1, 1, 1], GPU::SFloat[2, 2, 2], GPU::SFloat[3, 3, 3],
+                      GPU::SFloat[4, 4, 4], GPU::SFloat[5, 5, 5]))
+end
+
+# 3-input integer variant re-compilation on the fly
+assert_array("3-input GPU.kernel compiled for SFloat creates integer variant", GPU::Int32,
+             [11, 22, 33],
+             k3.call(GPU::UInt8[1, 2, 3], GPU::UInt16[10, 10, 10], GPU::Int32[1, 2, 3]))
+assert_true("3-input integer variant is cached",
+            k3.variant(1, 2, 3).equal?(k3.variant(1, 2, 3)) &&
+            k3.variant(1, 2, 3).dtypes == [1, 2, 3] &&
+            k3.variant(1, 2, 3).out_dtypes == [3])
+
+# 3, 4, and 5 inputs with GPU.fuse (including broadcasting and scalars)
+if max_bufs >= 5
+  f4 = GPU.fuse { |a, b, c, d| a * b + c - d }
+  r_f4 = f4.call(GPU::SFloat[[1, 2, 3]], GPU::SFloat[[10], [20]], 2.0, GPU::SFloat[0, 1, 2])
+  assert_true("fuse 4 args (3 arrays + scalar) broadcast shape", r_f4.shape == [2, 3])
+  assert_ary("fuse 4 args values", [12.0, 21.0, 30.0, 22.0, 41.0, 60.0], r_f4.to_a.flatten)
+  assert_true("fuse 4 args is one dispatch",
+              dispatches {
+                f4.call(GPU::SFloat[[1, 2, 3]], GPU::SFloat[[10], [20]], 2.0, GPU::SFloat[0, 1, 2]).to_a
+              } == ["fuse"])
+end
+if max_bufs >= 6
+  f5 = GPU.fuse { |a, b, c, d, e| a + b + c + d + e }
+  assert_ary("fuse 5 arrays broadcast",
+             [11111.0, 11112.0, 11121.0, 11122.0],
+             f5.call(GPU::SFloat[[1, 2]], GPU::SFloat[[10], [20]], GPU::SFloat[100],
+                     GPU::SFloat[1000], GPU::SFloat[10000]).to_a.flatten)
+end
+
+# Multiple outputs: 1-element Array, 2 outputs, 3 outputs
+k_one_ary = GPU.kernel { |x| [x + 1] }
+one_res = k_one_ary.call(GPU::SFloat[1, 2, 3])
+assert_true("block returning 1-element Array returns a 1-element Array",
+            one_res.is_a?(Array) && one_res.size == 1 && one_res[0].to_a == [2.0, 3.0, 4.0])
+assert_true("single output x + 1 and [x + 1] have distinct cache entries",
+            !GPU.kernel { |x| x + 1 }.equal?(GPU.kernel { |x| [x + 1] }))
+
+k_two_out = GPU.kernel { |x, y| [x + y, x - y] }
+assert_true("2-input 2-output metadata",
+            k_two_out.inputs == 2 && k_two_out.outputs == 2 && k_two_out.out_dtypes == [0, 0])
+o_sum, o_diff = k_two_out.call(GPU::SFloat[10, 20, 30], GPU::SFloat[1, 2, 3])
+assert_ary("2-output first result", [11.0, 22.0, 33.0], o_sum.to_a)
+assert_ary("2-output second result", [9.0, 18.0, 27.0], o_diff.to_a)
+assert_true("2-output GPU.kernel is one dispatch",
+            dispatches {
+              s, d = k_two_out.call(GPU::SFloat[10, 20], GPU::SFloat[1, 2])
+              s.to_a; d.to_a
+            } == ["kernel"])
+assert_true("identical multi-output kernels share cache entry",
+            GPU.kernel { |x, y| [x + y, x - y] }.equal?(k_two_out))
+
+# map and map2 returning multiple outputs
+ms, md = GPU::SFloat[1, 2, 3].map { |x| [x * 2, x * x] }
+assert_ary("map multi-output [0]", [2.0, 4.0, 6.0], ms.to_a)
+assert_ary("map multi-output [1]", [1.0, 4.0, 9.0], md.to_a)
+m2s, m2p = GPU::SFloat[2, 3].map2(GPU::SFloat[4, 5]) { |x, y| [x + y, x * y] }
+assert_ary("map2 multi-output [0]", [6.0, 8.0], m2s.to_a)
+assert_ary("map2 multi-output [1]", [8.0, 15.0], m2p.to_a)
+
+# Shared iterate loop emitted once across multiple outputs
+k_shared_loop = GPU.kernel { |x|
+  s = iterate(x, 3) { |acc, i| acc * 2 }
+  [s + 1, s - 1]
+}
+assert_true("shared iterate loop emitted once across outputs",
+            k_shared_loop.glsl.split("for (int ").size == 2, k_shared_loop.glsl)
+lo1, lo2 = k_shared_loop.call(GPU::SFloat[1, 2])
+assert_ary("shared loop output 0", [9.0, 17.0], lo1.to_a)
+assert_ary("shared loop output 1", [7.0, 15.0], lo2.to_a)
+
+# 2 distinct loops vs 1 shared loop have distinct cache keys
+k_two_loops = GPU.kernel { |x|
+  s1 = iterate(x, 3) { |acc, i| acc * 2 }
+  s2 = iterate(x, 3) { |acc, i| acc * 2 }
+  [s1 + 1, s2 - 1]
+}
+assert_true("shared vs duplicate loops have distinct cache keys",
+            !k_shared_loop.equal?(k_two_loops))
+
+# 3 inputs, 3 outputs (with mixed dtypes, 2D shape, index/row/col)
+if max_bufs >= 6
+  k3x3 = GPU.kernel { |a, b, c| [a + b, b * c, uint8(a + c)] }
+  assert_true("3-input 3-output metadata", k3x3.inputs == 3 && k3x3.outputs == 3)
+  r0, r1, r2 = k3x3.call(GPU::SFloat[1, 2, 3, 4, 5],
+                         GPU::SFloat[10, 20, 30, 40, 50],
+                         GPU::SFloat[2, 3, 4, 5, 6])
+  assert_array("3x3 output 0 (SFloat)", GPU::SFloat, [11.0, 22.0, 33.0, 44.0, 55.0], r0)
+  assert_array("3x3 output 1 (SFloat)", GPU::SFloat, [20.0, 60.0, 120.0, 200.0, 300.0], r1)
+  assert_array("3x3 output 2 (UInt8)", GPU::UInt8, [3, 5, 7, 9, 11], r2)
+  assert_true("3x3 is one dispatch",
+              dispatches {
+                a0, a1, a2 = k3x3.call(GPU::SFloat[1, 2], GPU::SFloat[3, 4], GPU::SFloat[5, 6])
+                a0.to_a; a1.to_a; a2.to_a
+              } == ["kernel"])
+
+  # 3x3 with integer variant + row/col
+  k_rc = GPU.kernel { |a, b, c| [a + row * 10, b + col, uint8(c)] }
+  rc0, rc1, rc2 = k_rc.call(GPU::Int32[[1, 2], [3, 4]],
+                            GPU::UInt16[[10, 10], [20, 20]],
+                            GPU::SFloat[[0.5, 255.9], [-1.0, 42.1]])
+  assert_array("3x3 mixed dtypes + row/col out 0 (Int32)", GPU::Int32, [[1, 2], [13, 14]], rc0)
+  assert_array("3x3 mixed dtypes + row/col out 1 (UInt16)", GPU::UInt16, [[10, 11], [20, 21]], rc1)
+  assert_array("3x3 mixed dtypes + row/col out 2 (UInt8)", GPU::UInt8, [[0, 255], [0, 42]], rc2)
+end
+
+# Mixed packed/unpacked outputs across word boundaries and tail elements
+if max_bufs >= 5
+  k_all_types = GPU.kernel { |x| [uint8(x), uint16(x * 10), int32(x * 100), x * 0.5] }
+  [1, 2, 3, 4, 5, 1027].each do |len|
+    src = GPU::SFloat.new(len).seq
+    ou8, ou16, oi32, of32 = k_all_types.call(src)
+    assert_true("mixed 4-output packing n=#{len} dtypes/sizes",
+                ou8.class == GPU::UInt8 && ou16.class == GPU::UInt16 &&
+                oi32.class == GPU::Int32 && of32.class == GPU::SFloat &&
+                ou8.shape == [len] && ou16.shape == [len] &&
+                oi32.shape == [len] && of32.shape == [len] &&
+                ou8.to_a == (0...len).map { |i| [i, 255].min } &&
+                ou16.to_a == (0...len).map { |i| [i * 10, 65535].min } &&
+                oi32.to_a == (0...len).map { |i| i * 100 } &&
+                of32.to_a == (0...len).map { |i| i * 0.5 })
+  end
+end
+
+# per == 2 path (UInt16 + SFloat, no UInt8)
+k_u16_f32 = GPU.kernel { |x| [uint16(x * 3), x + 0.5] }
+p16, pf32 = k_u16_f32.call(GPU::SFloat.new(1027).seq)
+assert_true("mixed 2-output (UInt16 + SFloat, per=2) n=1027",
+            p16.class == GPU::UInt16 && pf32.class == GPU::SFloat &&
+            p16.to_a == (0...1027).map { |i| i * 3 } &&
+            pf32.to_a == (0...1027).map { |i| i + 0.5 })
+
+# Empty input arrays produce empty output arrays
+eo0, eo1 = k_two_out.call(GPU::SFloat.new(0), GPU::SFloat.new(0))
+assert_true("multi-output kernel on empty arrays returns empty arrays",
+            eo0.shape == [0] && eo1.shape == [0] && eo0.to_a == [] && eo1.to_a == [])
+
+# Multi-output GPU.fuse with broadcasting, scalars, mixed dtypes, single dispatch
+if max_bufs >= 5
+  f_multi = GPU.fuse { |a, b, s| [a + b, uint8(b * s)] }
+  assert_true("GPU::Fused#outputs", f_multi.outputs == 2)
+  fo0, fo1 = f_multi.call(GPU::SFloat[[1, 2, 3]], GPU::SFloat[[10], [20]], 2.5)
+  assert_true("fuse multi-output shapes and classes",
+              fo0.class == GPU::SFloat && fo0.shape == [2, 3] &&
+              fo1.class == GPU::UInt8 && fo1.shape == [2, 3])
+  assert_ary("fuse multi-output [0]", [11.0, 12.0, 13.0, 21.0, 22.0, 23.0], fo0.to_a.flatten)
+  assert_true("fuse multi-output [1]", fo1.to_a == [[25, 25, 25], [50, 50, 50]], fo1.to_a.inspect)
+  assert_true("fuse multi-output is one dispatch",
+              dispatches {
+                a0, a1 = f_multi.call(GPU::SFloat[[1, 2]], GPU::SFloat[[3], [4]], 2.0)
+                a0.to_a; a1.to_a
+              } == ["fuse"])
+  fo_u8_0, fo_f_1 = GPU.fuse { |a, b| [a, b] }.call(GPU::UInt8[1, 2, 3], GPU::SFloat[[10], [20]])
+  assert_true("fuse multi-output with packed broadcast input",
+              fo_u8_0.class == GPU::UInt8 && fo_u8_0.to_a == [[1, 2, 3], [1, 2, 3]] &&
+              fo_f_1.class == GPU::SFloat && fo_f_1.to_a == [[10.0, 10.0, 10.0], [20.0, 20.0, 20.0]])
+end
+
+# Re-entrancy: variant calling another kernel, and WarmFused with multiple outputs
+class ReentrantKernel < GPU::Kernel
+  OTHER = GPU.kernel { |x| x * 100 }
+  attr_reader :side
+  def variant(*codes)
+    @side = OTHER.call(GPU::SFloat[1, 2, 3]).to_a
+    super
+  end
+end
+rk_multi = GPU.kernel { |a, b, c| [a + b, b + c] }
+rk_sub = ReentrantKernel.compile_ex(rk_multi.glsl, [0, 0, 0], [0, 0], 0, 0)
+rk_sub.instance_variable_set(:@inputs, 3)
+rk_sub.instance_variable_set(:@tree, rk_multi.instance_variable_get(:@tree))
+rk_sub.instance_variable_set(:@multi_output, true)
+ro0, ro1 = rk_sub.call(GPU::Int32[1, 2], GPU::Int32[10, 20], GPU::Int32[100, 200])
+assert_true("re-entrant #variant on 3-in 2-out kernel preserves inputs and outputs",
+            ro0.class == GPU::Int32 && ro0.to_a == [11, 22] &&
+            ro1.class == GPU::Int32 && ro1.to_a == [110, 220] &&
+            rk_sub.side == [100.0, 200.0, 300.0])
+
+warm_multi = WarmFused.new(GPU.fuse { |x, y| [x + y, x - y] }.expr, 2)
+wm0, wm1 = warm_multi.call(GPU::SFloat[10, 20], GPU::SFloat[1, 2])
+assert_true("multi-output WarmFused preserves call across re-entrant default hash",
+            wm0.to_a == [11.0, 22.0] && wm1.to_a == [9.0, 18.0] &&
+            warm_multi.warmed == [700.0, 800.0, 900.0, 1000.0])
+
+# Error cases for multi-input / multi-output
+assert_raise_with("3-input shape mismatch -> GPU::ShapeError", GPU::ShapeError, "[3]", "[2]") do
+  k3.call(GPU::SFloat[1, 2, 3], GPU::SFloat[1, 2, 3], GPU::SFloat[1, 2])
+end
+assert_raise("3-input wrong arg count -> ArgumentError", ArgumentError) do
+  k3.call(GPU::SFloat[1, 2], GPU::SFloat[1, 2])
+end
+assert_raise("3-input dtypes: wrong count -> ArgumentError", ArgumentError) do
+  GPU.kernel(dtypes: [GPU::UInt8, GPU::UInt8]) { |a, b, c| a + b + c }
+end
+assert_raise("empty output array in GPU.kernel -> ArgumentError", ArgumentError) do
+  GPU.kernel { |x| [] }
+end
+assert_raise("empty output array in GPU.kernel_source -> ArgumentError", ArgumentError) do
+  GPU.kernel_source { |x| [] }
+end
+assert_raise("empty output array in GPU.fuse -> ArgumentError", ArgumentError) do
+  GPU.fuse { |x| [] }
+end
+assert_raise("empty output array in map -> ArgumentError", ArgumentError) do
+  GPU::SFloat[1, 2].map { |x| [] }
+end
+assert_raise("reduce: with multiple outputs -> ArgumentError", ArgumentError) do
+  GPU.kernel(reduce: :sum) { |x| [x, x] }
+end
+assert_raise("sum with block returning Array -> ArgumentError", ArgumentError) do
+  GPU::SFloat[1, 2].sum { |x| [x, x] }
+end
+assert_raise("condition inside output array -> TypeError", TypeError) do
+  GPU.kernel { |x, y| [x + y, x > y] }
+end
+assert_raise("nested array inside output array -> TypeError", TypeError) do
+  GPU.kernel { |x, y| [x + y, [x - y]] }
+end
+assert_raise("non-numeric inside output array -> TypeError", TypeError) do
+  GPU.kernel { |x| [x, "nope"] }
+end
+assert_raise_with("another block's expr inside output array -> ArgumentError", ArgumentError, "another block") do
+  GPU.kernel { |x, y| [x + y, diff.expr] }
+end
+assert_raise("SComplex as 3rd input -> TypeError", TypeError) do
+  k3.call(GPU::SFloat[1, 2, 3, 4], GPU::SFloat[1, 2, 3, 4], spectrum)
+end
+assert_raise("arity: 0 -> ArgumentError", ArgumentError) do
+  GPU.kernel(arity: 0) { 1 }
+end
+assert_raise("arity: -1 -> ArgumentError", ArgumentError) do
+  GPU.kernel(arity: -1) { 1 }
+end
+
+# Exceeding max_storage_buffers raises a clear ArgumentError
+if max_bufs <= 256
+  assert_raise_with("GPU.kernel inputs + output > max_storage_buffers -> ArgumentError",
+                    ArgumentError, "storage buffers") do
+    GPU.kernel(arity: max_bufs) { |*v| v[0] }
+  end
+  assert_raise_with("GPU.kernel input + outputs > max_storage_buffers -> ArgumentError",
+                    ArgumentError, "storage buffers") do
+    GPU.kernel { |x| Array.new(max_bufs) { x } }
+  end
+  assert_raise_with("GPU.fuse arrays + outputs > max_storage_buffers -> ArgumentError",
+                    ArgumentError, "storage buffers") do
+    GPU.fuse { |x| Array.new(max_bufs) { x } }.call(GPU::SFloat[1, 2])
+  end
+else
+  # On software drivers (e.g. lavapipe) reporting huge limits, test the check directly
+  # with compile_ex when feasible without allocating gigabytes.
+  puts "INFO skipping live max_storage_buffers=#{max_bufs} exhaustion test (>256)"
+end
+
+# GC / cleanup while multi-output dispatches are still pending
+GPU.sync
+gc_outs = nil
+(lambda do
+  tmp_k = GPU.kernel { |a, b, c| [a + b + c, a * b * c, uint8(a + c)] }
+  tmp_a = GPU::SFloat.new(16).seq
+  tmp_b = GPU::SFloat.new(16).fill(2.0)
+  tmp_c = GPU::SFloat.new(16).fill(3.0)
+  gc_outs = tmp_k.call(tmp_a, tmp_b, tmp_c)
+end).call
+GC.start if Object.const_defined?(:GC)
+assert_true("multi-output kernel & inputs collected while dispatch is pending",
+            gc_outs[0].to_a == (0...16).map { |i| i + 5.0 } &&
+            gc_outs[1].to_a == (0...16).map { |i| i * 6.0 } &&
+            gc_outs[2].to_a == (0...16).map { |i| i + 3 })
+
+GPU.sync
+gc_fouts = nil
+(lambda do
+  tmp_f = GPU.fuse { |a, b, s| [a + b, b * s] }
+  gc_fouts = tmp_f.call(GPU::SFloat[[1, 2]], GPU::SFloat[[10], [20]], 3.0)
+end).call
+GC.start if Object.const_defined?(:GC)
+assert_true("multi-output GPU.fuse collected while dispatch is pending",
+            gc_fouts[0].to_a == [[11.0, 12.0], [21.0, 22.0]] &&
+            gc_fouts[1].to_a == [[30.0, 30.0], [60.0, 60.0]])
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

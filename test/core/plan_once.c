@@ -74,6 +74,70 @@ int main(void) {
         gpu_kn_raw(NULL) == 0 && gpu_kn_push_constant_size(NULL) == 0);
   gpu_kn_raw_args_reset();
 
+  /* Multi-input / multi-output validation paths that need no device. */
+  gpu_kn_dtypes_reset();
+  check("dtypes_add_in rejects invalid dtype",
+        gpu_kn_dtypes_add_in(99) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("dtypes_add_out rejects negative dtype",
+        gpu_kn_dtypes_add_out(-1) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("compile_ex with no inputs fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_ex("", 0, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  check("compile_ex with no outputs fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_ex("", 0, 0, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_add_in(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32);
+  check("compile_ex with reduce and multiple outputs fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_ex("", 0, GPU_KN_REDUCE_SUM, 0) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("compile_ex clears staged dtypes even on failure",
+        gpu_kn_compile_ex("", 0, 0, 0) == NULL &&
+        strstr(gpu_core_last_error_message(), "at least 1 input") != NULL);
+  check("compile_fused_ex with no outputs fails with GPU_CORE_ARGUMENT",
+        gpu_kn_compile_fused_ex("", 0, 1, 1) == NULL &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("compile_fused_ex with NULL source fails with GPU_CORE_ARGUMENT",
+        (gpu_kn_dtypes_add_out(GPU_CORE_DTYPE_FLOAT32),
+         gpu_kn_compile_fused_ex(NULL, 0, 1, 1) == NULL &&
+         gpu_core_last_error_kind() == GPU_CORE_ARGUMENT));
+  check("gpu_kn_outputs(NULL) and gpu_kn_out_dtype_at(NULL, 0) are 0",
+        gpu_kn_outputs(NULL) == 0 && gpu_kn_out_dtype_at(NULL, 0) == 0);
+  check("call_args_add rejects NULL buffer",
+        gpu_kn_call_args_add(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("call_check_arrays rejects NULL kernel",
+        gpu_kn_call_check_arrays(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("call_check_variant rejects NULL kernel",
+        gpu_kn_call_check_variant(NULL, 1, 1) == -1 && gpu_core_last_error_kind() == GPU_CORE_RUNTIME);
+  check("call_ex rejects NULL kernel",
+        gpu_kn_call_ex(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("call_reduce_ex rejects NULL kernel",
+        gpu_kn_call_reduce_ex(NULL, NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_args_reset();
+  check("fuse_check_device_ex rejects no plan",
+        gpu_kn_fuse_check_device_ex(2) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("fuse_call_ex rejects no plan",
+        gpu_kn_fuse_call_ex(NULL) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT &&
+        strstr(gpu_core_last_error_message(), "no plan") != NULL);
+  gpu_kn_args_reset();
+  check("fuse_check_device_ex rejects 0 outputs",
+        gpu_kn_args_add_shape(GPU_CORE_DTYPE_FLOAT32, 1, 4, 0, 0, 0) == 0 &&
+        gpu_kn_fuse_plan(0) == 0 &&
+        gpu_kn_fuse_check_device_ex(0) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  check("fuse_call_ex takes the plan even when kernel is NULL",
+        gpu_kn_fuse_call_ex(NULL) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_RUNTIME &&
+        strcmp(gpu_kn_fuse_signature(), "") == 0);
+  check("take_output on empty list returns NULL", gpu_kn_take_output(0) == NULL);
+  gpu_kn_outputs_reset();
+  gpu_kn_call_args_reset();
+  gpu_kn_args_reset();
+
   printf("%s\n", failures ? "SOME CHECKS FAILED" : "ALL CHECKS PASSED");
   return failures ? 1 : 0;
 }
