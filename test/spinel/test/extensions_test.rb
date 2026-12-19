@@ -37,11 +37,11 @@ uc = GPU::UInt8[100, 200, 30, 40]
 puts k3.call(ua, ub, uc).class
 puts k3.call(ua, ub, uc).to_a.inspect
 
-km = GPU.kernel { |x, y| [x + y, u8(x)] }
+km = GPU.kernel(dtypes: [GPU::SFloat, GPU::UInt8]) { |x, y| [x + y, y] }
 puts km.inputs
 puts km.outputs
 puts km.out_dtypes.inspect
-m0, m1 = km.call(a, b)
+m0, m1 = km.call(a, ua)
 puts m0.class
 puts m1.class
 puts ints(m0).inspect
@@ -54,9 +54,9 @@ puts kex.out_dtypes.inspect
 puts ints(kex.call(a, b)).inspect
 
 puts "== multi-output GPU.fuse"
-fm = GPU.fuse { |x, y| [x + y, u16(x * y)] }
+fm = GPU.fuse { |x, y| [x + y, y] }
 puts fm.outputs
-f0, f1 = fm.call(GPU::SFloat[[1, 2], [3, 4]], GPU::SFloat[10, 20])
+f0, f1 = fm.call(GPU::SFloat[[1, 2], [3, 4]], GPU::UInt16[10, 20])
 puts f0.class
 puts f1.class
 puts ints2d(f0).inspect

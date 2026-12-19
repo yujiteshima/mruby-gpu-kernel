@@ -13,7 +13,7 @@ GPU::UInt8
 [0, 1]
 GPU::SFloat
 GPU::UInt8
-[11, 22, 33, 44]
+[2, 4, 6, 8]
 [1, 2, 3, 4]
 2
 [0, 0]
@@ -23,7 +23,7 @@ GPU::UInt8
 GPU::SFloat
 GPU::UInt16
 [[11, 22], [13, 24]]
-[[10, 40], [30, 80]]
+[[10, 20], [10, 20]]
 TypeError: compile_ex in_dtypes expects an Array of dtype codes, got String
 TypeError: compile_ex out_dtypes expects an Array of dtype codes, got String
 TypeError: compile_fused_ex out_dtypes expects an Array of dtype codes, got String
