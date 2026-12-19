@@ -343,7 +343,9 @@ one dispatch: on an Apple M6, about 140 µs of GPU time for the 65,536 elements.
 arguments as the block has parameters (`#arity`); for a block that takes any number,
 say `GPU.fuse(arity: 3) { |*v| ... }`. Each argument is an array or a number, in any
 mix, and at least one is an array; a block has at most 16 parameters. The result is a
-new array with the dtype of the block's expression.
+new array with the dtype of the block's expression — or, when the block returns an
+`Array` of expressions, an `Array` of new arrays in a single dispatch, each with the
+dtype of its expression (mixed dtypes allowed).
 
 **Scalars** come both ways. A number passed to `#call` travels to the shader as a push
 constant, so changing it costs nothing. A local variable the block reads is read once,
@@ -393,7 +395,8 @@ pay nothing for broadcasting. Vulkan guarantees 128 bytes of push constants, and
 uses 4 for the count, 4 for each dimension after the first, 4 × rank for each stretched
 array, and 4 for each number: 24 bytes for the mask, and 64 for three stretched
 four-dimensional arrays. A call that needs more than the device has, or more storage
-buffers than it binds in one shader (Vulkan guarantees 4: three arrays and the result),
+buffers than it binds in one shader (Vulkan guarantees 4: for a single output, three
+arrays and the result; multiple outputs share the same limit),
 raises `ArgumentError`.
 
 **Caching, and what a call costs.** The block is traced once, by `GPU.fuse`, and never
@@ -526,22 +529,58 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
 - Keep the expression on the left. `2 * x` raises `TypeError`, because mruby has no
   numeric coercion — the same rule the arrays themselves follow.
 
-### Not yet
+### Known limits
 
-`map2` and `GPU.kernel` do not broadcast (use `GPU.fuse` to broadcast);
-`GPU.fuse` has no reductions (and takes at most 16 arguments), and reductions take a
-single output expression and compute in float32. The total number of input and output
-arrays in one kernel cannot exceed the device's `maxStorageBuffersPerShaderStage`
-(`GPU::Kernel.max_storage_buffers`, at least 4 in Vulkan); exceeding it raises
-`ArgumentError`. In traced blocks, no loop whose
-count depends on the data, and no indexing into neighbouring elements: a block knows its
-element's index, but reads only that element (use `GPU::RawKernel` for hand-written GLSL
-when you need arbitrary indexing, shared memory, or data-dependent loops). A shader that fails to compile raises
-`GPU::CompileError` carrying glslang's own message. It is a `GPU::Error`, like
-every failure of the device or the driver; the classes are mruby-gpu-runtime's.
-Arrays of different shapes in `map2` or a multi-input `GPU.kernel` (`[2, 3]` with
-`[3, 2]` too), and shapes that do not broadcast in `GPU.fuse`, raise `GPU::ShapeError`,
-which is an `ArgumentError`.
+- **No arbitrary Ruby control flow in traced blocks.** `if`, `while`, `&&` and `||`
+  cannot be traced; use `where`, `&`/`|`/`!`, and `iterate` with an `Integer` bound
+  known at trace time. There are no data-dependent loop counts and no indexing into
+  neighbouring elements (a block knows its element's index, but reads only that element).
+  Use `GPU::RawKernel` when you need arbitrary indexing, shared memory, or
+  data-dependent loops.
+- **`GPU.fuse` limits.** At most 16 arguments (`GPU_KERNEL_FUSE_MAX_ARGS = 16`), and no
+  reductions.
+- **Storage buffers and push constants.** The total number of input and output arrays in
+  one kernel cannot exceed the device's `maxStorageBuffersPerShaderStage`
+  (`GPU::Kernel.max_storage_buffers`, at least 4 in Vulkan); exceeding it raises
+  `ArgumentError`. Push constants cannot exceed the device limit (at least 128 bytes in
+  Vulkan).
+- **`GPU::RawKernel` is for trusted code only.** It passes the GLSL source straight to
+  `glslangValidator` and runs arbitrary shader code on the GPU driver. Never pass
+  untrusted or user-supplied GLSL.
+- **Runtime `glslangValidator`.** Any kernel not present in the AOT table requires
+  `glslangValidator` on `PATH` (or via `GLSLANG=`) at run time. Programs whose kernels
+  are all [compiled when the program is built](#compiling-kernels-when-the-program-is-built)
+  do not need it on the device (`GPU_KERNEL_AOT=strict` refuses runtime compilation).
+- **Float32 literals and reductions.** Float literals in traced shaders are rounded to
+  float32 and printed by the core (whole numbers below `1e15` are printed whole; other
+  finite values use the shortest decimal that round-trips back to that float32; infinity
+  and NaN use `uintBitsToFloat`). Reductions compute in float32 and take a single output
+  expression.
+- **No broadcasting in `map2` / `GPU.kernel`, and no complex arrays in traced blocks.**
+  Use `GPU.fuse` to broadcast. A `GPU::SComplex` raises `TypeError` in traced blocks
+  (take `#real` or `#magnitude` first, or use `GPU::RawKernel`).
+- **Error classes.** A shader that fails to compile raises `GPU::CompileError` carrying
+  glslang's own message, and mismatched or unbroadcastable shapes raise
+  `GPU::ShapeError` (an `ArgumentError`). Both are `GPU::Error` subclasses from
+  `mruby-gpu-runtime`.
+
+## Example 1
+
+Example 1 in [mruby-gpu-examples](https://github.com/yujiteshima/mruby-gpu-examples)
+(`example1/lowpass.rb` on the `example1-lowpass-mrbgpu-58` branch) applies a 2-D FFT
+low-pass filter to a 256×256 crop of a camera frame. From `mruby-gpu-kernel`, it uses:
+
+- **One fused broadcast kernel** to build the circular low-pass mask in a single
+  dispatch (`[1, 256]` × `[256, 1]` → `[256, 256]`, signature `"2:bb"`):
+
+  ```ruby
+  low = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+  ```
+
+- **AOT kernel compilation** so the shader is compiled at build time instead of calling
+  `glslangValidator` on the first frame (measured first-frame timings for
+  `lowpass_loop.rb` on Apple M6 and Raspberry Pi 5 are in
+  [Compiling kernels when the program is built](#compiling-kernels-when-the-program-is-built)).
 
 ## Requirements
 
@@ -549,7 +588,8 @@ which is an `ArgumentError`.
   automatically as a dependency via mgem-list.
 - A Vulkan 1.1+ loader and a compute-capable device.
 - **`glslangValidator` on `PATH` at run time** (override with `GLSLANG=`). The base gem
-  needs it only at build time; this one shells out to it whenever a new block is traced.
+  needs it only at build time; this one runs it directly (without a shell, via
+  `posix_spawnp`) whenever a new kernel is not in the AOT table.
   A program whose kernels were
   [compiled when it was built](#compiling-kernels-when-the-program-is-built) does not
   need it on the device.
@@ -927,14 +967,15 @@ argument until the call returns, so that a collection inside the call cannot fre
 ## How it fits together
 
 ```
-mrblib/gpu_kernel.rb   Expr / Codegen / KernelContext / GPU.kernel / GPU.fuse / NArray#map, #map2, #sum, #dot
+mrblib/gpu_kernel.rb   Expr / Codegen / KernelContext / GPU.kernel / GPU.fuse / GPU.raw_kernel / NArray#map, #map2, #sum, #dot
    │                   block -> expression tree -> GLSL (statements for loops, an expression for the rest)
    ▼
-src/gpu_kernel.c       the binding for mruby: GPU::Kernel and GPU::Fused, their arguments, the classes of
-   │                   the arrays, the exceptions; GPU::Kernel#variant and GPU::Fused#specialize run here
+src/gpu_kernel.c       the binding for mruby: GPU::Kernel, GPU::Fused and GPU::RawKernel, their arguments,
+   │                   the classes of the arrays, the exceptions; #variant and #specialize run here
    ▼
 src/core/              the core, plain C (gpu_kernel_core.h), which the binding for Spinel calls too:
-   │                   GPU::Kernel: the table, or glslangValidator -> SPIR-V -> pipeline -> dispatch (2 or 3 buffers)
+   │                   GPU::Kernel / GPU::RawKernel: AOT table, or glslangValidator (posix_spawnp) -> SPIR-V
+   │                   -> pipeline -> dispatch (1+ inputs, 1+ outputs, axis: reductions, raw buffers)
    │                   GPU::Fused#call: shapes -> broadcast -> signature -> push constants -> dispatch
    │                   a Float's literal; the lookup in the table (gpu_kernel_aot.c), the signature rule
    │                   (gpu_kernel_fuse.c)
@@ -957,22 +998,19 @@ recorded into the same deferred batch as mruby-gpu-narray's built-in operators:
 mruby-gpu-narray supplies the `GPU::NArray` classes the kernels work on. The build fetches
 both gems unless `build_config.rb` already lists them.
 
-## Verified on
+## Supported devices (verified on)
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 378/378 tests pass,
-  with and without `GPU_CORE_GC_STRESS=1`, and `test/aot/run.sh` (17/17) and
-  `test/aot/damaged.sh` (6/6) with a table.
-- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, gcc 13.3, this gem at
-  7962b2f, with tables made on the Mac (the Pi's own Ruby is 3.2 and has no Prism):
-  378/378 tests pass, with and without `GPU_CORE_GC_STRESS=1`, and with a table;
-  `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL
-  compiler in reach, and writes the same files as with the run-time compile. The core
-  alone builds with `-Wall -Werror`, and `test/core/plan_once.c` passes.
-- **The Spinel form** — Spinel 4aba5e8. On macOS, `spin test` passes the eight programs of
-  [test/spinel](test/spinel/README.md) and the application with a table, with and without
-  `GPU_CORE_GC_STRESS=1`, and AddressSanitizer reports nothing in them. On the Raspberry
-  Pi 5, the nine programs of this gem at 531b9ab, packed on the Mac, build with `make` and
-  print the same bytes, with and without the switch.
+| Device / environment | Status | Recorded runs |
+|---|---|---|
+| **Apple M6** (macOS, MoltenVK, Vulkan 1.1) | Verified | mruby 3.4.0 & 4.0.0 at PR #25 (`7962b2f` / Spinel `4aba5e8`): 378/378 tests (with and without `GPU_CORE_GC_STRESS=1`), `test/aot/run.sh` (17/17), `test/aot/damaged.sh` (6/6), Spinel 8 programs + table app (with and without `GPU_CORE_GC_STRESS=1`, ASan clean). Later PRs on mruby 4.0.0: PR #30 (380/380, `test/aot/run.sh` 26/26), PR #32 (`max_storage_buffers = 31`, 506/506, `test/aot/run.sh` 17/17), PR #33 (577/577 with and without `GPU_CORE_GC_STRESS=1`). |
+| **Raspberry Pi 5** (V3D 7.1.10.2, Ubuntu 24.04, gcc 13.3) | Verified (at `7962b2f`) | mruby 4.0.0 with tables made on the Mac (Ubuntu 24.04's Ruby is 3.2 without Prism): 378/378 tests (with and without `GPU_CORE_GC_STRESS=1`, and with a table), `test/aot/run.sh` (17/17), `test/aot/damaged.sh` (6/6), Example 1 runs with no GLSL compiler in reach and writes the same files as the runtime compile. Core alone builds with `-Wall -Werror`, and `test/core/plan_once.c` passes. Spinel form (at `531b9ab`, Spinel `4aba5e8`, packed on the Mac): 9 programs build with `make` and print the same bytes (with and without `GPU_CORE_GC_STRESS=1`). Not yet re-run on Pi 5 after PRs #30–#34. |
+| **Mesa lavapipe, x86_64** (CI, `ubuntu-24.04`, `llvmpipe (LLVM 20.1.2, 256 bits)`, Vulkan 1.4.318) | Verified (`6783b66`) | GitHub Actions run `50499067971`: mruby 3.4.0 & 4.0.0 (Ruby 3.4 & 3.3.0), 574/574 tests (with and without `GPU_CORE_GC_STRESS=1`; 3 live `max_storage_buffers` exhaustion tests skipped because lavapipe reports >256), `test/aot/run.sh` (26/26), `test/aot/damaged.sh`, cross-build check, `test/spinel/table` under mruby, `Build the core alone` (`gcc` & `clang` `-Wall -Werror`), and `spin test` (with and without `GPU_CORE_GC_STRESS=1`, plus table app without GLSL compiler). |
+| **Mesa lavapipe, arm64** (CI, `ubuntu-24.04-arm`, `llvmpipe (LLVM 20.1.2, 128 bits)`, Vulkan 1.4.318) | Verified (`6783b66`) | GitHub Actions run `50499067971`: mruby 3.4.0 & 4.0.0 (Ruby 3.4), 574/574 tests (with and without `GPU_CORE_GC_STRESS=1`; same 3 live exhaustion skips), `test/aot/run.sh` (26/26), `test/aot/damaged.sh`, cross-build check, `test/spinel/table` under mruby, and `spin test` (with and without `GPU_CORE_GC_STRESS=1`, plus table app without GLSL compiler). |
+| **Jetson AGX Orin** | Not recorded yet | — |
+| **GTX 1080 Ti** | Not recorded yet | — |
+
+The Apple M5 timings in [Why](#why) were recorded earlier and are kept as originally
+measured.
 
 ## License
 
