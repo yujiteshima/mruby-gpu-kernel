@@ -1,0 +1,1017 @@
+/* gpu_kernel_core.c -- the core of mruby-gpu-kernel. See gpu_kernel_core.h.
+ *
+ * A kernel is one or two input buffers plus one output buffer (the result
+ * array, or the per-workgroup partials of a reduction), so its layout is two
+ * or three storage buffers and the push constants. A kernel of GPU.fuse has
+ * one storage buffer for each array and one for the result, and its push
+ * constants carry the element count, the result's shape, the strides of each
+ * array that is broadcast, and the scalars (gpu_kernel_fuse.h).
+ *
+ * The pipelines, the buffers and the dispatches are the runtime's core
+ * (gpu_core.h). A dispatch joins the runtime's deferred batch, as the
+ * operators of mruby-gpu-narray do: nothing is submitted until a result is
+ * read.
+ *
+ * GLSL is compiled by running glslangValidator rather than by linking
+ * glslang, so the link dependency stays libvulkan only, and the compiler is
+ * the one that builds mruby-gpu-narray's own shaders. A kernel whose GLSL is
+ * in the table of kernels compiled when the program was built
+ * (gpu_kernel_aot.h) is not compiled here: its pipeline is made from the
+ * table's SPIR-V.
+ */
+
+/* This file computes floats on the host (the sum of a reduction's partials,
+ * a Float's literal), and both forms must get the same bits on every
+ * machine: no contraction into fused multiply-adds, which compilers may do
+ * by default where the target has them. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
+#include "gpu_kernel_core.h"
+#include "gpu_kernel_aot.h"
+#include "gpu_kernel_fuse.h"
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* The fuse rule has its own names for the limits, and the core's header has
+ * the runtime's: they must agree. */
+typedef char kn_fuse_args_agree[GPU_KN_FUSE_MAX_ARGS == GPU_KERNEL_FUSE_MAX_ARGS ? 1 : -1];
+typedef char kn_fuse_dims_agree[GPU_KN_FUSE_MAX_DIMS == GPU_KERNEL_FUSE_MAX_DIMS ? 1 : -1];
+typedef char kn_core_dims_agree[GPU_KN_FUSE_MAX_DIMS == GPU_CORE_MAX_DIMS ? 1 : -1];
+typedef char kn_fuse_words_agree[GPU_KN_FUSE_MAX_WORDS == GPU_KERNEL_FUSE_MAX_WORDS ? 1 : -1];
+
+struct gpu_kernel {
+  gpu_core_pipeline *pipeline;
+  int inputs;        /* input arrays: 1 or 2, or any number for a kernel of GPU.fuse */
+  int reduce;        /* GPU_KN_REDUCE_NONE for element-wise, else how partials combine */
+  int words;         /* 32-bit words of push constants: 1, 7 with the shape, or what GPU.fuse needs */
+  int fused;         /* compiled for GPU.fuse: dispatched by gpu_kn_fuse_call() */
+  long in_dtype[2];  /* what the shader reads its inputs as (not for GPU.fuse) */
+  long out_dtype;    /* what it writes */
+  int shape;         /* the block reads index(d): the push constants carry the shape */
+  int precompiled;   /* its SPIR-V came from the table, not from glslangValidator */
+};
+
+/* Push constants of a kernel whose block reads index(d): n, then s0, s1, e1,
+ * s2, e2, e3 (GPU::Kernel.coordinates in mrblib/gpu_kernel.rb). */
+#define KN_SHAPE_WORDS 7
+
+/* UInt8 and UInt16 are packed into 32-bit words, and one thread writes one
+ * whole word: this many elements. */
+static uint32_t elements_per_thread(long dtype) {
+  return dtype == GPU_CORE_DTYPE_UINT8 ? 4 : dtype == GPU_CORE_DTYPE_UINT16 ? 2 : 1;
+}
+
+/* ---- Versions ---- */
+
+long gpu_kn_api_version(void) {
+  return GPU_KN_API_VERSION;
+}
+
+long gpu_kn_check_core(void) {
+  const long have = gpu_core_api_version();
+  const long major = have >> 16, minor = have & 0xffff;
+  const int ok = major == GPU_CORE_API_VERSION_MAJOR &&
+                 (major == 0 ? minor == GPU_CORE_API_VERSION_MINOR
+                             : minor >= GPU_CORE_API_VERSION_MINOR);
+  if (ok) return 0;
+  const int runtime_is_older = GPU_CORE_API_VERSION_MAJOR > major ||
+    (GPU_CORE_API_VERSION_MAJOR == major && GPU_CORE_API_VERSION_MINOR > minor);
+  return gpu_core_fail(GPU_CORE_RUNTIME,
+    "mruby-gpu-kernel was built with the core API %d.%d of mruby-gpu-runtime "
+    "(its copy of gpu_core.h), but the runtime provides %ld.%ld. %s",
+    GPU_CORE_API_VERSION_MAJOR, GPU_CORE_API_VERSION_MINOR, major, minor,
+    runtime_is_older ? "Update mruby-gpu-runtime."
+                     : "Update mruby-gpu-kernel, or build with an older mruby-gpu-runtime.");
+}
+
+/* ---- The messages of a failed compile ----
+ *
+ * The output of glslangValidator, which a compile error carries, can be
+ * longer than the last-error record holds. The whole message is kept here,
+ * and the record has its beginning (gpu_kn_compile_message()). */
+
+static char *compile_message = NULL;
+
+/* A growing C string. A failure to grow keeps what fits: a message is
+ * still reported, if shorter. */
+typedef struct {
+  char *text;
+  size_t length, room;
+} kn_text;
+
+static void text_add(kn_text *t, const char *s) {
+  size_t n = strlen(s);
+  if (t->length + n + 1 > t->room) {
+    size_t room = t->room ? t->room : 256;
+    while (room < t->length + n + 1) room *= 2;
+    char *grown = (char *)realloc(t->text, room);
+    if (!grown) {
+      if (t->room == 0) return;
+      n = t->room - t->length - 1;
+    } else {
+      t->text = grown;
+      t->room = room;
+    }
+  }
+  memcpy(t->text + t->length, s, n);
+  t->length += n;
+  t->text[t->length] = '\0';
+}
+
+/* Record a failure of a compile whose message is `text`, and keep the whole
+ * of it. Takes the text over. */
+static void compile_fail_text(long kind, kn_text *text) {
+  free(compile_message);
+  compile_message = text->text;   /* NULL when nothing could be kept */
+  gpu_core_fail(kind, "%s", compile_message ? compile_message : "");
+}
+
+static void compile_failf(long kind, const char *format, ...) GPU_CORE_PRINTF(2, 3);
+static void compile_failf(long kind, const char *format, ...) {
+  char message[GPU_CORE_MESSAGE_SIZE];
+  va_list ap;
+  va_start(ap, format);
+  if (vsnprintf(message, sizeof(message), format, ap) < 0) message[0] = '\0';
+  va_end(ap);
+  kn_text text = { NULL, 0, 0 };
+  text_add(&text, message);
+  compile_fail_text(kind, &text);
+}
+
+/* A failure the runtime's core recorded: its message is the whole one. */
+static void compile_keep_record(void) {
+  kn_text text = { NULL, 0, 0 };
+  text_add(&text, gpu_core_last_error_message());
+  free(compile_message);
+  compile_message = text.text;
+}
+
+const char *gpu_kn_compile_message(void) {
+  return compile_message ? compile_message : "";
+}
+
+/* ---- GLSL to SPIR-V ---- */
+
+static uint8_t *read_file(const char *path, size_t *size) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long len = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (len < 0) { fclose(f); return NULL; }
+  uint8_t *buf = (uint8_t *)malloc((size_t)len + 1);
+  if (buf) {
+    size_t got = fread(buf, 1, (size_t)len, f);
+    buf[got] = '\0';
+    if (size) *size = got;
+  }
+  fclose(f);
+  return buf;
+}
+
+/* GLSL source -> SPIR-V, by glslangValidator: the words, which the caller
+ * frees, or NULL with GPU_CORE_COMPILE recorded, whose message is
+ * glslangValidator's own output, so that a bad block reads like a Ruby
+ * error rather than a silent failure. */
+static uint8_t *glsl_to_spirv(const char *src, size_t src_len, size_t *size) {
+  const char *tmpdir = getenv("TMPDIR");
+  if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+
+  static unsigned long seq = 0;
+  unsigned long id = seq++;
+  char comp_path[1024], spv_path[1024], log_path[1024], cmd[4096];
+  snprintf(comp_path, sizeof(comp_path), "%s/mruby-gpu-kernel-%ld-%lu.comp",
+           tmpdir, (long)getpid(), id);
+  snprintf(spv_path, sizeof(spv_path), "%s/mruby-gpu-kernel-%ld-%lu.spv",
+           tmpdir, (long)getpid(), id);
+  snprintf(log_path, sizeof(log_path), "%s/mruby-gpu-kernel-%ld-%lu.log",
+           tmpdir, (long)getpid(), id);
+
+  FILE *f = fopen(comp_path, "wb");
+  if (!f) {
+    kn_text text = { NULL, 0, 0 };
+    text_add(&text, "cannot write ");
+    text_add(&text, comp_path);
+    compile_fail_text(GPU_CORE_COMPILE, &text);
+    return NULL;
+  }
+  fwrite(src, 1, src_len, f);
+  fclose(f);
+
+  const char *glslang = getenv("GLSLANG");
+  if (!glslang || !*glslang) glslang = "glslangValidator";
+
+  snprintf(cmd, sizeof(cmd), "\"%s\" -V \"%s\" -o \"%s\" > \"%s\" 2>&1",
+           glslang, comp_path, spv_path, log_path);
+  int rc = system(cmd);
+
+  if (rc != 0) {
+    uint8_t *log = read_file(log_path, NULL);
+    kn_text msg = { NULL, 0, 0 };
+    if (rc != -1 && WIFEXITED(rc) && (WEXITSTATUS(rc) == 126 || WEXITSTATUS(rc) == 127)) {
+      /* The shell's status for a command it could not find or run. Without
+       * this the message would be the shell's alone ("sh: ...: not found"). */
+      char what[160];
+      text_add(&msg, "this kernel (");
+      text_add(&msg, gpu_kernel_aot_describe(src, src_len, what, sizeof(what)));
+      text_add(&msg, ") was not compiled when the program was built, and the GLSL "
+                     "compiler could not be run now (");
+      text_add(&msg, glslang);
+      text_add(&msg, "): install glslang (glslangValidator on PATH), name the compiler "
+                     "with GLSLANG=, or compile the kernel when the program is built "
+                     "(GPU_KERNEL_PRECOMPILE; see the README)");
+      if (log && *log) {
+        text_add(&msg, "\n");
+        text_add(&msg, (const char *)log);
+      }
+    } else {
+      text_add(&msg, log ? (const char *)log
+        : "glslangValidator failed (is it on PATH? override with GLSLANG=)");
+    }
+    free(log);
+    remove(comp_path);
+    remove(log_path);
+    remove(spv_path);
+    compile_fail_text(GPU_CORE_COMPILE, &msg);
+    return NULL;
+  }
+
+  uint8_t *spv = read_file(spv_path, size);
+  remove(comp_path);
+  remove(log_path);
+  remove(spv_path);
+  if (!spv) {
+    compile_failf(GPU_CORE_COMPILE,
+      "glslangValidator reported success but its SPIR-V output could not be read");
+  }
+  return spv;
+}
+
+/* ---- Kernels ---- */
+
+/* The kind a pipeline that failed is reported as, so that the binding
+ * raises the class that the runtime names for it: GPU::CompileError like
+ * any other bad block, unless the failure is about memory, the device or a
+ * missing feature. */
+static long pipeline_failure_kind(long kind) {
+  switch (kind) {
+    case GPU_CORE_DEVICE:
+    case GPU_CORE_OUT_OF_MEMORY:
+    case GPU_CORE_UNSUPPORTED:
+    case GPU_CORE_COMPILE:
+    case GPU_CORE_SHAPE:
+      return kind;
+    default:
+      return GPU_CORE_ERROR;
+  }
+}
+
+/* GLSL source -> a kernel whose layout is `inputs` + 1 storage buffers and
+ * `words` 32-bit words of push constants.
+ *
+ * The SPIR-V is the table's when the source is in the table of kernels that
+ * were compiled when the program was built; otherwise the source is
+ * compiled here, by glslangValidator. What a miss does besides is
+ * GPU_KERNEL_AOT's to say (gpu_kn_aot_mode()): nothing, a line on stderr, or
+ * an error in place of the compile. */
+static gpu_kernel *compile_kernel(const char *src, size_t src_len, int inputs, int reduce,
+                                  int words, int fused, int64_t in_dtypes, int64_t out_dtype,
+                                  int shape) {
+  if (out_dtype < 0 || out_dtype >= GPU_CORE_DTYPE_COUNT || in_dtypes < 0 || in_dtypes > 15) {
+    compile_failf(GPU_CORE_ARGUMENT, "unknown dtype codes %lld and %lld",
+                  (long long)in_dtypes, (long long)out_dtype);
+    return NULL;
+  }
+  if (gpu_core_start() != 0) {
+    compile_keep_record();
+    return NULL;
+  }
+
+  size_t spv_size = 0;
+  int damaged = 0;
+  const uint8_t *spv = (const uint8_t *)gpu_kernel_aot_find(src, src_len, &spv_size, &damaged);
+  uint8_t *compiled = NULL;
+  if (!spv) {
+    gpu_kernel_aot_mode mode = gpu_kernel_aot_get_mode();
+    char what[160];
+    if (damaged) {
+      /* Said in every mode: the table is not what the build step wrote. The
+       * kernel is then one that is not in the table. */
+      fprintf(stderr, "mruby-gpu-kernel: the table has this kernel (%s), but what it holds for "
+                      "it is not SPIR-V; the table is damaged, and the kernel is not taken "
+                      "from it\n",
+              gpu_kernel_aot_describe(src, src_len, what, sizeof(what)));
+    }
+    if (mode == GPU_KERNEL_AOT_STRICT) {
+      compile_failf(GPU_CORE_COMPILE,
+        "this kernel (%s) is not among the %lu compiled when the program was built, "
+        "and GPU_KERNEL_AOT=strict does not compile it now",
+        gpu_kernel_aot_describe(src, src_len, what, sizeof(what)),
+        (unsigned long)gpu_kernel_aot_table_size);
+      return NULL;
+    }
+    if (mode == GPU_KERNEL_AOT_WARN) {
+      fprintf(stderr, "mruby-gpu-kernel: compiling a kernel now (%s): it is not among the %lu "
+                      "compiled when the program was built\n",
+              gpu_kernel_aot_describe(src, src_len, what, sizeof(what)),
+              (unsigned long)gpu_kernel_aot_table_size);
+    }
+    spv = compiled = glsl_to_spirv(src, src_len, &spv_size);
+    if (!spv) return NULL;
+  }
+
+  /* (a, out) or (a, b, out) with { uint n; } as push constants; a kernel of
+   * GPU.fuse has as many inputs and words as its GLSL declares
+   * (gpu_kn_fuse_check_device() has checked them against the device). */
+  gpu_core_pipeline *pipeline = gpu_core_pipeline_create(spv, spv_size, (uint32_t)inputs + 1,
+                                                         (uint32_t)words * sizeof(uint32_t), 0,
+                                                         fused ? "fuse" : "kernel");
+  int precompiled = compiled == NULL;
+  free(compiled);
+  if (!pipeline) {
+    /* A layout the device does not take, and a host with no memory for the
+     * handle, are reported as the runtime reports them. Otherwise the
+     * message says that the GLSL itself compiled. The operation and the
+     * reason are static strings, so they outlive the record. */
+    const long kind = gpu_core_last_error_kind();
+    if (kind == GPU_CORE_ARGUMENT || kind == GPU_CORE_NO_MEMORY) {
+      compile_keep_record();
+      return NULL;
+    }
+    const char *operation = gpu_core_last_error_operation();
+    const char *reason = gpu_core_last_error_reason();
+    char msg[320];
+    snprintf(msg, sizeof(msg),
+      "%s but the compute pipeline could not be created: "
+      "%s failed: %s (VkResult %d)",
+      precompiled ? "the SPIR-V was made when the program was built" : "SPIR-V compiled",
+      operation ? operation : "(null)", reason ? reason : "(null)",
+      (int)gpu_core_last_error_vk_result());
+    compile_failf(pipeline_failure_kind(kind), "%s", msg);
+    return NULL;
+  }
+
+  gpu_kernel *k = (gpu_kernel *)calloc(1, sizeof(*k));
+  if (!k) {
+    gpu_core_pipeline_release(pipeline);
+    compile_failf(GPU_CORE_NO_MEMORY, "out of host memory for a kernel");
+    return NULL;
+  }
+  k->pipeline = pipeline;
+  k->inputs = inputs;
+  k->reduce = reduce;
+  k->words = words;
+  k->fused = fused;
+  k->in_dtype[0] = (long)(in_dtypes & 3);
+  k->in_dtype[1] = (long)((in_dtypes >> 2) & 3);
+  k->out_dtype = (long)out_dtype;
+  k->shape = shape;
+  k->precompiled = precompiled;
+  return k;
+}
+
+gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, int64_t reduce,
+                           int64_t in_dtypes, int64_t out_dtype, int64_t shape) {
+  if (inputs != 1 && inputs != 2) {
+    compile_failf(GPU_CORE_ARGUMENT, "a kernel takes 1 or 2 inputs, got %lld", (long long)inputs);
+    return NULL;
+  }
+  if (reduce < GPU_KN_REDUCE_NONE || reduce > GPU_KN_REDUCE_MAX) {
+    compile_failf(GPU_CORE_ARGUMENT, "unknown reduction code %lld", (long long)reduce);
+    return NULL;
+  }
+  if (!glsl) {
+    compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile: no GLSL");
+    return NULL;
+  }
+  return compile_kernel(glsl, glsl_size, (int)inputs, (int)reduce, shape ? KN_SHAPE_WORDS : 1, 0,
+                        in_dtypes, out_dtype, shape ? 1 : 0);
+}
+
+gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arrays,
+                                 int64_t words, int64_t out_dtype) {
+  if (arrays < 1 || arrays > GPU_KN_FUSE_MAX_ARGS || words < 1 || words > GPU_KN_FUSE_MAX_WORDS) {
+    compile_failf(GPU_CORE_ARGUMENT,
+      "a fused kernel takes 1 to %d arrays and 1 to %d words of push constants, got %lld and %lld",
+      GPU_KN_FUSE_MAX_ARGS, GPU_KN_FUSE_MAX_WORDS, (long long)arrays, (long long)words);
+    return NULL;
+  }
+  if (!glsl) {
+    compile_failf(GPU_CORE_ARGUMENT, "gpu_kn_compile_fused: no GLSL");
+    return NULL;
+  }
+  return compile_kernel(glsl, glsl_size, (int)arrays, GPU_KN_REDUCE_NONE, (int)words, 1, 0,
+                        out_dtype, 0);
+}
+
+void gpu_kn_release(gpu_kernel *k) {
+  if (!k) return;
+  /* Safe at any time: the runtime keeps the pipeline until the dispatches
+   * that are still only recorded have run. */
+  gpu_core_pipeline_release(k->pipeline);
+  free(k);
+}
+
+long gpu_kn_inputs(const gpu_kernel *k)      { return k ? k->inputs : 0; }
+long gpu_kn_reduce(const gpu_kernel *k)      { return k ? k->reduce : 0; }
+long gpu_kn_fused(const gpu_kernel *k)       { return k ? k->fused : 0; }
+long gpu_kn_out_dtype(const gpu_kernel *k)   { return k ? k->out_dtype : 0; }
+long gpu_kn_words(const gpu_kernel *k)       { return k ? k->words : 0; }
+long gpu_kn_precompiled(const gpu_kernel *k) { return k ? k->precompiled : 0; }
+
+long gpu_kn_in_dtype(const gpu_kernel *k, long i) {
+  return k && (i == 0 || i == 1) ? k->in_dtype[i] : 0;
+}
+
+/* ---- GPU::Kernel#call ---- */
+
+long gpu_kn_check_call(const gpu_kernel *k, int64_t argc) {
+  if (!k) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_check_call: no kernel");
+  if (k->fused) {
+    return gpu_core_fail(GPU_CORE_TYPE,
+      "this kernel was compiled for GPU.fuse; call the object GPU.fuse returned");
+  }
+  if (argc != k->inputs) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "this kernel takes %d array(s) (its block has that many parameters), got %lld",
+      k->inputs, (long long)argc);
+  }
+  return 0;
+}
+
+/* The arrays of a call, as the kernel takes them: `b` for a kernel of two
+ * inputs only. */
+static long check_inputs(const char *function, const gpu_kernel *k, const gpu_core_buffer *a,
+                         const gpu_core_buffer *b) {
+  if (!k) return gpu_core_fail(GPU_CORE_ARGUMENT, "%s: no kernel", function);
+  if (!a || (k->inputs == 2 && !b)) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "%s: this kernel takes %d array(s)", function,
+                         k->inputs);
+  }
+  return 0;
+}
+
+/* A buffer's shape, as "[2, 3]". */
+#define KN_SHAPE_TEXT 64
+static const char *shape_text(char out[KN_SHAPE_TEXT], const gpu_core_buffer *buf) {
+  const long ndim = gpu_core_buffer_ndim(buf);
+  size_t used = 0;
+  out[used++] = '[';
+  for (long d = 0; d < ndim && d < GPU_CORE_MAX_DIMS; d++) {
+    used += (size_t)snprintf(out + used, KN_SHAPE_TEXT - used, d ? ", %u" : "%u",
+                             (unsigned)(uint32_t)gpu_core_buffer_dim(buf, d));
+  }
+  snprintf(out + used, KN_SHAPE_TEXT - used, "]");
+  return out;
+}
+
+long gpu_kn_check_arrays(const gpu_kernel *k, const gpu_core_buffer *a, const gpu_core_buffer *b) {
+  if (check_inputs("gpu_kn_check_arrays", k, a, b) != 0) return -1;
+  /* Two arrays must have one shape: [2, 3] with [3, 2] is an error although
+   * the element counts agree. Broadcasting is GPU.fuse's. */
+  if (k->inputs == 2) {
+    int same = gpu_core_buffer_ndim(a) == gpu_core_buffer_ndim(b);
+    for (long d = 0; d < GPU_CORE_MAX_DIMS && same; d++) {
+      same = (uint32_t)gpu_core_buffer_dim(a, d) == (uint32_t)gpu_core_buffer_dim(b, d);
+    }
+    if (!same) {
+      char sa[KN_SHAPE_TEXT], sb[KN_SHAPE_TEXT];
+      return gpu_core_fail(GPU_CORE_SHAPE,
+        "shape mismatch: %s vs %s (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)",
+        shape_text(sa, a), shape_text(sb, b));
+    }
+  }
+  /* A kernel reads its inputs as the dtypes it was compiled for. For other
+   * arrays the binding asks GPU::Kernel#variant for the block compiled
+   * again. */
+  if (gpu_core_buffer_dtype(a) != k->in_dtype[0] ||
+      (k->inputs == 2 && gpu_core_buffer_dtype(b) != k->in_dtype[1])) {
+    return 1;
+  }
+  return 0;
+}
+
+long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_buffer *a,
+                          const gpu_core_buffer *b) {
+  if (!k || !a || (inputs == 2 && !b) || k->fused || k->inputs != inputs ||
+      gpu_core_buffer_dtype(a) != k->in_dtype[0] ||
+      (inputs == 2 && gpu_core_buffer_dtype(b) != k->in_dtype[1])) {
+    return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
+  }
+  return 0;
+}
+
+/* What the shader relies on, whatever was checked before: every input
+ * holds the n elements it reads, as the dtype the kernel reads it as. An
+ * array of one shape and a narrower dtype is shorter in bytes, and reading
+ * it as the wider one would run past its end. Then the push constants, and
+ * the device. */
+static long prepare_call(const gpu_kernel *k, gpu_core_buffer *const in[2], uint32_t n,
+                         uint32_t pc[KN_SHAPE_WORDS]) {
+  for (int i = 0; i < k->inputs; i++) {
+    size_t need = (size_t)n * gpu_core_dtype_size(k->in_dtype[i]);
+    if (gpu_core_buffer_size(in[i]) < need) {
+      return gpu_core_fail(GPU_CORE_SHAPE, "argument %d holds %lld bytes and the kernel reads %lld",
+                           i + 1, (long long)gpu_core_buffer_size(in[i]), (long long)need);
+    }
+  }
+  if (gpu_core_start() != 0) return -1;
+
+  memset(pc, 0, KN_SHAPE_WORDS * sizeof(uint32_t));
+  pc[0] = n;
+  if (k->shape) {
+    /* The shape padded on the right with 1: e1, e2, e3, and the elements one
+     * step in each dimension covers: s0, s1, s2. */
+    const long ndim = gpu_core_buffer_ndim(in[0]);
+    uint32_t e[GPU_CORE_MAX_DIMS];
+    for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+      e[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(in[0], d) : 1;
+    }
+    pc[6] = e[3];
+    pc[5] = e[2];
+    pc[4] = e[3];                 /* s2 */
+    pc[3] = e[1];
+    pc[2] = e[2] * e[3];          /* s1 */
+    pc[1] = e[1] * e[2] * e[3];   /* s0 */
+  }
+  return 0;
+}
+
+gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b) {
+  if (check_inputs("gpu_kn_call", k, a, b) != 0) return NULL;
+  if (k->fused || k->reduce != GPU_KN_REDUCE_NONE) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call: this kernel is %s",
+                  k->fused ? "GPU.fuse's (gpu_kn_fuse_call)" : "a reduction (gpu_kn_call_reduce)");
+    return NULL;
+  }
+  gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
+  const uint32_t n = (uint32_t)gpu_core_buffer_count(a);
+  uint32_t pc[KN_SHAPE_WORDS];
+  if (prepare_call(k, in, n, pc) != 0) return NULL;
+
+  /* The result has the first array's shape and the dtype of the block's
+   * expression. */
+  const long ndim = gpu_core_buffer_ndim(a);
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) shape[d] = (uint32_t)gpu_core_buffer_dim(a, d);
+  gpu_core_buffer *out = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, k->out_dtype,
+                                                (uint32_t)ndim, shape[0], shape[1], shape[2],
+                                                shape[3]);
+  if (!out) return NULL;
+
+  const uint32_t per = elements_per_thread(k->out_dtype);
+  gpu_core_buffer *bufs[3] = { in[0], in[1], NULL };   /* the inputs, then the result */
+  bufs[k->inputs] = out;
+  gpu_core_dispatch_desc dispatch;
+  memset(&dispatch, 0, sizeof(dispatch));
+  dispatch.pipeline = k->pipeline;
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)k->inputs + 1;
+  dispatch.push_constants = pc;
+  dispatch.push_constant_size = (uint32_t)k->words * sizeof(uint32_t);
+  dispatch.groups[0] = ((n + per - 1) / per + 255) / 256;
+  dispatch.label = "kernel";
+  if (gpu_core_dispatch(&dispatch) != 0) {
+    gpu_core_buffer_release(out);
+    return NULL;
+  }
+  return out;
+}
+
+long gpu_kn_call_reduce(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer *b, double *out) {
+  if (check_inputs("gpu_kn_call_reduce", k, a, b) != 0) return -1;
+  if (!out) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: no place for the result");
+  if (k->fused || k->reduce == GPU_KN_REDUCE_NONE) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_reduce: this kernel is %s",
+                         k->fused ? "GPU.fuse's (gpu_kn_fuse_call)" : "element-wise (gpu_kn_call)");
+  }
+  gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
+  const uint32_t n = (uint32_t)gpu_core_buffer_count(a);
+  uint32_t pc[KN_SHAPE_WORDS];
+  if (prepare_call(k, in, n, pc) != 0) return -1;
+
+  /* One float32 partial per workgroup, combined here in double precision
+   * (the same arrangement as mruby-gpu-narray's #sum). */
+  if (n == 0) {
+    if (k->reduce == GPU_KN_REDUCE_SUM) {
+      *out = 0.0;
+      return 0;
+    }
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "min/max of an empty array");
+  }
+  const uint32_t groups = (n + 255) / 256;
+  gpu_core_buffer *partial = gpu_core_buffer_create((size_t)groups * sizeof(float),
+                                                    GPU_CORE_BUFFER_STORAGE,
+                                                    GPU_CORE_DTYPE_FLOAT32, 0, 0, 0, 0, 0);
+  if (!partial) return -1;
+
+  gpu_core_buffer *bufs[3] = { in[0], in[1], NULL };
+  bufs[k->inputs] = partial;
+  gpu_core_dispatch_desc dispatch;
+  memset(&dispatch, 0, sizeof(dispatch));
+  dispatch.pipeline = k->pipeline;
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)k->inputs + 1;
+  dispatch.push_constants = pc;
+  dispatch.push_constant_size = (uint32_t)k->words * sizeof(uint32_t);
+  dispatch.groups[0] = groups;
+  dispatch.label = "kernel";
+  if (gpu_core_dispatch(&dispatch) != 0) {
+    gpu_core_buffer_release(partial);
+    return -1;
+  }
+
+  /* Mapping runs the batch: the partials are its last dispatch. */
+  const float *pm = (const float *)gpu_core_buffer_map(partial);
+  if (!pm) {
+    gpu_core_buffer_release(partial);
+    return -1;
+  }
+  double acc = (k->reduce == GPU_KN_REDUCE_SUM) ? 0.0 : (double)pm[0];
+  for (uint32_t i = 0; i < groups; i++) {
+    double v = (double)pm[i];
+    switch (k->reduce) {
+      case GPU_KN_REDUCE_SUM: acc += v; break;
+      case GPU_KN_REDUCE_MIN: if (v < acc) acc = v; break;
+      case GPU_KN_REDUCE_MAX: if (v > acc) acc = v; break;
+    }
+  }
+  gpu_core_buffer_unmap(partial);
+  gpu_core_buffer_release(partial);
+  *out = acc;
+  return 0;
+}
+
+/* ---- GPU.fuse ----
+ *
+ * The arguments of the call that is being made, and its plan. One of each
+ * for the process: a binding makes them again after any Ruby that runs
+ * between the plan and the call (gpu_kernel_core.h), and a call uses its
+ * plan once. */
+
+static gpu_kernel_fuse_arg fuse_args[GPU_KN_FUSE_MAX_ARGS];
+static int fuse_argc = 0;
+static gpu_core_buffer *fuse_bufs[GPU_KN_FUSE_MAX_ARGS];   /* the arrays, in the list's order */
+static int fuse_arrays = 0;    /* arguments of the list that are arrays */
+static int fuse_buffers = 0;   /* of those, the ones that have a buffer */
+static gpu_kernel_fuse_plan fuse_plan_now;
+static int fuse_planned = 0;   /* the plan is the list's */
+
+long gpu_kn_fuse_check_arity(int64_t arity, int64_t argc) {
+  if (arity > GPU_KN_FUSE_MAX_ARGS) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "GPU.fuse takes at most %d arguments, got a block with %lld",
+                         GPU_KN_FUSE_MAX_ARGS, (long long)arity);
+  }
+  if (argc != arity) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "this fused expression takes %lld argument(s) (its block has that many parameters), got %lld",
+      (long long)arity, (long long)argc);
+  }
+  return 0;
+}
+
+void gpu_kn_args_reset(void) {
+  fuse_argc = 0;
+  fuse_arrays = 0;
+  fuse_buffers = 0;
+  fuse_planned = 0;
+  fuse_plan_now.sig[0] = '\0';
+  /* No pointer to an array outlives the list: the array may be gone. */
+  memset(fuse_bufs, 0, sizeof(fuse_bufs));
+}
+
+/* The next argument of the list, cleared, or NULL with the failure
+ * recorded. */
+static gpu_kernel_fuse_arg *next_arg(void) {
+  if (fuse_argc >= GPU_KN_FUSE_MAX_ARGS) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "GPU.fuse takes at most %d arguments", GPU_KN_FUSE_MAX_ARGS);
+    return NULL;
+  }
+  fuse_planned = 0;
+  gpu_kernel_fuse_arg *a = &fuse_args[fuse_argc++];
+  memset(a, 0, sizeof(*a));
+  return a;
+}
+
+long gpu_kn_args_add_array(gpu_core_buffer *buf) {
+  if (!buf) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_args_add_array: no buffer");
+  gpu_kernel_fuse_arg *a = next_arg();
+  if (!a) return -1;
+  a->kind = GPU_KERNEL_FUSE_ARRAY;
+  a->dtype = (int)gpu_core_buffer_dtype(buf);
+  a->ndim = (uint32_t)gpu_core_buffer_ndim(buf);
+  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) a->shape[d] = (uint32_t)gpu_core_buffer_dim(buf, d);
+  a->count = gpu_core_buffer_count(buf);
+  /* The buffers are in the order of the arrays, which is the order of the
+   * kernel's bindings. */
+  fuse_bufs[fuse_arrays++] = buf;
+  fuse_buffers++;
+  return 0;
+}
+
+long gpu_kn_args_add_int(int64_t value) {
+  gpu_kernel_fuse_arg *a = next_arg();
+  if (!a) return -1;
+  a->kind = GPU_KERNEL_FUSE_INTEGER;
+  a->integer = (long long)value;
+  return 0;
+}
+
+long gpu_kn_args_add_float(double value) {
+  gpu_kernel_fuse_arg *a = next_arg();
+  if (!a) return -1;
+  a->kind = GPU_KERNEL_FUSE_FLOAT;
+  a->number = (float)value;
+  return 0;
+}
+
+long gpu_kn_args_add_shape(int64_t dtype, int64_t ndim, int64_t d0, int64_t d1, int64_t d2,
+                           int64_t d3) {
+  const int64_t extent[GPU_CORE_MAX_DIMS] = { d0, d1, d2, d3 };
+  if (dtype < 0 || dtype >= GPU_CORE_DTYPE_COUNT || ndim < 1 || ndim > GPU_CORE_MAX_DIMS) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "gpu_kn_args_add_shape: dtype %lld and %lld dimensions describe no array",
+      (long long)dtype, (long long)ndim);
+  }
+  uint64_t count = 1;
+  for (int64_t d = 0; d < ndim; d++) {
+    if (extent[d] < 0 || (uint64_t)extent[d] > UINT32_MAX ||
+        count * (uint64_t)extent[d] > UINT32_MAX) {
+      return gpu_core_fail(GPU_CORE_ARGUMENT,
+        "gpu_kn_args_add_shape: extent %lld of dimension %lld describes no array",
+        (long long)extent[d], (long long)d);
+    }
+    count *= (uint64_t)extent[d];
+  }
+  gpu_kernel_fuse_arg *a = next_arg();
+  if (!a) return -1;
+  a->kind = GPU_KERNEL_FUSE_ARRAY;
+  a->dtype = (int)dtype;
+  a->ndim = (uint32_t)ndim;
+  for (int64_t d = 0; d < ndim; d++) a->shape[d] = (uint32_t)extent[d];
+  a->count = (size_t)count;
+  fuse_arrays++;
+  return 0;
+}
+
+long gpu_kn_fuse_plan(long coords) {
+  char message[GPU_CORE_MESSAGE_SIZE];
+  fuse_planned = 0;
+  switch (gpu_kernel_fuse_plan_make(fuse_args, fuse_argc, coords != 0, &fuse_plan_now, message,
+                                    sizeof(message))) {
+    case GPU_KERNEL_FUSE_OK:
+      fuse_planned = 1;
+      return 0;
+    case GPU_KERNEL_FUSE_SHAPE: return gpu_core_fail(GPU_CORE_SHAPE, "%s", message);
+    case GPU_KERNEL_FUSE_RANGE: return gpu_core_fail(GPU_CORE_RANGE, "%s", message);
+    default:                    return gpu_core_fail(GPU_CORE_ARGUMENT, "%s", message);
+  }
+}
+
+const char *gpu_kn_fuse_signature(void) {
+  return fuse_planned ? fuse_plan_now.sig : "";
+}
+
+long gpu_kn_fuse_check_device(void) {
+  if (!fuse_planned) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_fuse_check_device: no plan");
+  if (gpu_core_start() != 0) return -1;
+  const gpu_kernel_fuse_plan *plan = &fuse_plan_now;
+  const uint32_t max_storage_buffers = (uint32_t)gpu_core_max_storage_buffers();
+  const uint32_t max_push_constant_size = (uint32_t)gpu_core_max_push_constant_size();
+  if ((uint32_t)plan->arrays + 1 > max_storage_buffers) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "GPU.fuse: %d arrays and the result are %d storage buffers, "
+      "and this device binds %d in one shader",
+      plan->arrays, plan->arrays + 1, (int)max_storage_buffers);
+  }
+  if ((uint32_t)plan->nwords * sizeof(uint32_t) > max_push_constant_size) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "GPU.fuse: this call needs %d bytes of push constants (shapes, strides and scalars), "
+      "and this device has %d; pass fewer scalars or broadcast fewer arrays",
+      plan->nwords * (int)sizeof(uint32_t), (int)max_push_constant_size);
+  }
+  return 0;
+}
+
+gpu_core_buffer *gpu_kn_fuse_call(gpu_kernel *k) {
+  if (!fuse_planned) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_fuse_call: no plan");
+    return NULL;
+  }
+  /* A plan serves one call. Take it and its arrays, and empty the list,
+   * before anything else: gpu_core_buffer_create() below may run the
+   * runtime's collect hook, which can run Ruby (finalizers, in Spinel), and
+   * that Ruby can make a list and a plan of its own. A binding that calls
+   * again without making the list again gets "no plan", and not the arrays
+   * of an earlier call, which may be gone. The runtime reads the buffers
+   * and the push constants while it records the dispatch. */
+  const gpu_kernel_fuse_plan plan = fuse_plan_now;
+  gpu_core_buffer *bufs[GPU_KN_FUSE_MAX_ARGS + 1];   /* the arrays, then the result */
+  memcpy(bufs, fuse_bufs, sizeof(fuse_bufs));
+  const int described = fuse_buffers != fuse_arrays;
+  gpu_kn_args_reset();
+
+  if (!k || !k->fused || k->inputs != plan.arrays || k->words != plan.nwords) {
+    gpu_core_fail(GPU_CORE_RUNTIME,
+      "GPU.fuse: the kernel for %s does not fit the call (%d arrays, %d words)",
+      plan.sig, plan.arrays, plan.nwords);
+    return NULL;
+  }
+  if (described) {
+    gpu_core_fail(GPU_CORE_ARGUMENT,
+      "gpu_kn_fuse_call: the arguments describe arrays that have no buffer (gpu_kn_args_add_shape)");
+    return NULL;
+  }
+
+  gpu_core_buffer *out = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, k->out_dtype,
+                                                plan.ndim, plan.shape[0], plan.shape[1],
+                                                plan.shape[2], plan.shape[3]);
+  if (!out) return NULL;
+
+  const uint32_t per = elements_per_thread(k->out_dtype);
+  bufs[plan.arrays] = out;
+  gpu_core_dispatch_desc dispatch;
+  memset(&dispatch, 0, sizeof(dispatch));
+  dispatch.pipeline = k->pipeline;
+  dispatch.buffers = bufs;
+  dispatch.buffer_count = (uint32_t)plan.arrays + 1;
+  dispatch.push_constants = plan.words;
+  dispatch.push_constant_size = (uint32_t)plan.nwords * sizeof(uint32_t);
+  dispatch.groups[0] = (uint32_t)(((plan.count + per - 1) / per + 255) / 256);
+  dispatch.label = "fuse";
+  if (gpu_core_dispatch(&dispatch) != 0) {
+    gpu_core_buffer_release(out);
+    return NULL;
+  }
+  return out;
+}
+
+/* ---- Float literals ---- */
+
+/* 1 when the decimal `m` * 10 ** `k`, negative when `negative` is not 0,
+ * reads back as f both ways a compiler may read it: straight into a
+ * float32, and into a double that is then rounded to a float32, as glslang
+ * does. The two differ for a decimal that lies very near the middle between
+ * two float32 values. The text has no decimal point, so the locale does not
+ * matter. */
+static int kn_reads_back(int negative, long long m, int k, float f) {
+  char text[48];   /* room for any long long and int: gcc cannot see that m and k are small */
+  snprintf(text, sizeof(text), "%s%llde%d", negative ? "-" : "", m, k);
+  const float back = strtof(text, NULL);
+  const float twice = (float)strtod(text, NULL);
+  return memcmp(&back, &f, sizeof(f)) == 0 && memcmp(&twice, &f, sizeof(f)) == 0;
+}
+
+long gpu_kn_float_literal(double value, char *out) {
+  if (!out) return 0;
+  if (isnan(value)) return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "uintBitsToFloat(0x7FC00000u)");
+  const float f = (float)value;
+  if (isinf(f)) {
+    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE,
+                    f > 0 ? "uintBitsToFloat(0x7F800000u)" : "uintBitsToFloat(0xFF800000u)");
+  }
+  /* A float32 that is a whole number below 1e15 is printed whole, all its
+   * digits, as mruby prints such a Float: the text is exactly f. It is f's
+   * value, not the Float's: 16777217.0, whose float32 is 16777216, is
+   * "16777216.0", so that one float32 has one text. -0.0 stays "-0.0". */
+  const double whole = (double)f;
+  if (whole == trunc(whole) && fabs(whole) < 1e15) {
+    return snprintf(out, GPU_KN_FLOAT_LITERAL_SIZE, "%.0f.0", whole);
+  }
+
+  /* Any other float32 is the shortest decimal that reads back as it, both
+   * ways (kn_reads_back): one to nine digits. A decimal that strtof alone
+   * reads back can fail through a double (0x15ae43fd, whose shortest
+   * decimal is 7.038531e-26, is one); nine digits always read back both
+   * ways. Of each length, the nearest decimal is tried first, and then its
+   * other neighbour, on the other side of f. At a power of two the float32
+   * values below f are closer together than those above, so the decimals
+   * that read back as f reach further above it than below it, and the
+   * nearest one can miss where the other one reads back: 2**87 is
+   * 1.5474251e+26, and the nearest decimal of 8 digits, 1.5474250e+26,
+   * misses. The decimals that read back as f are an interval around it,
+   * so if the nearest misses, at most one neighbour can read back: both
+   * are tried, and which side of f the nearest is on needs no test. */
+  int negative = 0, x = 0;
+  long long m = 0;           /* the digits, p + 1 of them: m * 10 ** (x - p) */
+  long long low = 1;         /* 10 ** p, the least m of p + 1 digits */
+  for (int p = 0; p < 9; p++, low *= 10) {
+    char e[GPU_KN_FLOAT_LITERAL_SIZE];
+    snprintf(e, sizeof(e), "%.*e", p, (double)f);
+    /* e is [-]d[.ddd]e(+|-)x: its digits and its exponent, whatever the
+     * locale's decimal point is. */
+    const char *s = e;
+    negative = *s == '-';
+    if (negative) s++;
+    m = 0;
+    for (; *s && *s != 'e' && *s != 'E'; s++) {
+      if (*s >= '0' && *s <= '9') m = m * 10 + (*s - '0');
+    }
+    x = *s ? atoi(s + 1) : 0;
+    if (p == 8 || kn_reads_back(negative, m, x - p, f)) break;
+    /* The neighbour above: past 9.99...9 it is 1.00...0 of the next power
+     * of ten. */
+    if (m + 1 == low * 10) {
+      if (kn_reads_back(negative, low, x + 1 - p, f)) { m = low; x++; break; }
+    } else if (kn_reads_back(negative, m + 1, x - p, f)) {
+      m++;
+      break;
+    }
+    /* The neighbour below: under 1.00...0 it is 9.99...9 of the power of
+     * ten below. */
+    if (m == low) {
+      if (kn_reads_back(negative, low * 10 - 1, x - 1 - p, f)) { m = low * 10 - 1; x--; break; }
+    } else if (kn_reads_back(negative, m - 1, x - p, f)) {
+      m--;
+      break;
+    }
+  }
+
+  char digits[24];   /* room for any long long; m has at most 9 digits */
+  int count = snprintf(digits, sizeof(digits), "%lld", m);
+  while (count > 1 && digits[count - 1] == '0') count--;
+  digits[count] = '\0';
+
+  /* In Float#to_s's notation: fixed from 1e-4 to 1e15, else d.ddde-05. */
+  char *o = out;
+  char *const end = out + GPU_KN_FLOAT_LITERAL_SIZE - 1;
+#define KN_PUT(c) do { if (o < end) *o++ = (c); } while (0)
+  if (negative) KN_PUT('-');
+  if (x >= -4 && x < 15) {
+    if (x >= 0) {
+      for (int i = 0; i <= x; i++) KN_PUT(i < count ? digits[i] : '0');
+      KN_PUT('.');
+      if (count > x + 1) {
+        for (int i = x + 1; i < count; i++) KN_PUT(digits[i]);
+      } else {
+        KN_PUT('0');
+      }
+    } else {
+      KN_PUT('0');
+      KN_PUT('.');
+      for (int i = 0; i < -x - 1; i++) KN_PUT('0');
+      for (int i = 0; i < count; i++) KN_PUT(digits[i]);
+    }
+  } else {
+    KN_PUT(digits[0]);
+    KN_PUT('.');
+    if (count > 1) {
+      for (int i = 1; i < count; i++) KN_PUT(digits[i]);
+    } else {
+      KN_PUT('0');
+    }
+    char exponent[16];   /* room for any int: gcc cannot see that x is small */
+    snprintf(exponent, sizeof(exponent), "e%c%02d", x < 0 ? '-' : '+', x < 0 ? -x : x);
+    for (const char *c = exponent; *c; c++) KN_PUT(*c);
+  }
+#undef KN_PUT
+  *o = '\0';
+  return (long)(o - out);
+}
+
+const char *gpu_kn_float_text(double value) {
+  static char text[GPU_KN_FLOAT_LITERAL_SIZE];
+  gpu_kn_float_literal(value, text);
+  return text;
+}
+
+/* ---- The table ---- */
+
+int64_t gpu_kn_aot_count(void) {
+  return (int64_t)gpu_kernel_aot_table_size;
+}
+
+long gpu_kn_aot_has(const char *glsl, size_t glsl_size) {
+  return glsl && gpu_kernel_aot_peek(glsl, glsl_size, NULL, NULL) != NULL;
+}
+
+int64_t gpu_kn_aot_hits(void)   { return (int64_t)gpu_kernel_aot_hits(); }
+int64_t gpu_kn_aot_misses(void) { return (int64_t)gpu_kernel_aot_misses(); }
+
+long gpu_kn_aot_mode(void) {
+  return (long)gpu_kernel_aot_get_mode();
+}
+
+const char *gpu_kn_aot_mode_name(long mode) {
+  return gpu_kernel_aot_mode_name((gpu_kernel_aot_mode)mode);
+}
+
+long gpu_kn_aot_set_mode(const char *name) {
+  gpu_kernel_aot_mode mode;
+  if (gpu_kernel_aot_mode_parse(name, &mode) != 0) return -1;
+  gpu_kernel_aot_set_mode(mode);
+  return 0;
+}
+
+const char *gpu_kn_aot_bad_setting(void) {
+  return gpu_kernel_aot_bad_setting();
+}

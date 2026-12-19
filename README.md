@@ -136,7 +136,11 @@ a.map { |x| iterate(x, 20) { |g, i| (g + x / g) * 0.5 } }   # loop: a real GLSL 
 - `iterate(init, count) { |acc, i| ... }` runs the block `count` times with `acc`
   carrying the value across rounds; `i` is the round number as a float. `count` must be
   an Integer when the block is traced -- a loop bound that depends on the data is not
-  expressible. Loops nest.
+  expressible. Loops nest. The block is run with `yield`, so its `self` is that of the
+  code it is written in: inside a kernel's block, the block's own context, with `sin`,
+  `where` and the rest. A proc made outside the kernel and passed with `&` keeps the
+  `self` it was made with, where `sin` and the rest are not found (`NoMethodError`);
+  one made of operators alone works anywhere.
 - A Ruby loop with a count known at trace time -- `3.times { y = y * 2 }` -- needs no
   special support: it is simply unrolled into the expression.
 
@@ -211,6 +215,24 @@ wrap in the middle, as NumPy would. An Integer among integers must fit in 32 bit
 **Conversions.** `uint8(e)`, `uint16(e)` and `int32(e)` of a float truncate toward zero
 and saturate, and NaN becomes 0; of an integer they keep the low bits. `float(e)` gives
 a float. These are the rules of `GPU::UInt8.cast`, inside the same dispatch.
+
+**Floats in the shader.** A Float in a block is a float literal in the GLSL, and the
+shader computes with the float32 nearest to it. The literal is that float32, printed by
+the gem's core. A float32 that is a whole number below 1e15 is printed whole, with all
+its digits: `2.0`, `255.0`, and `16777216.0` for `16777217.0`, whose float32 it is. Any
+other float32 is the shortest decimal that reads back as it (`0.01`, `33.333332` for
+`100.0 / 3`, `1.0e-05`), in the notation of `Float#to_s`. It reads back both straight
+into a float32 and through a double, as glslang reads it, and it is the float32 that
+`GPU::SFloat[f]` stores. So one float32 has one text, and two Floats with the same
+float32 give the same GLSL and share one compiled kernel. The text is not `Float#to_s`'s
+own: that is not the same in every form of this gem (mruby prints `100.0 / 3` as
+`33.3333333333333`, CRuby and Spinel as `33.333333333333336`) or in every version of
+mruby (4.0.0 prints `Math::E` as `2.71828182845905`, 3.4.0 as `2.71828182845904`), and
+with `MRB_USE_FLOAT32` it has 7 digits, where a float32 can need 9. The text is in the
+GLSL, which [the table](#the-table) is keyed by, and in what `GPU.kernel`'s cache is
+keyed by. Infinity and NaN have no literal, and are written by their bits
+(`uintBitsToFloat(0x7F800000u)`); so is a Float too large for a float32, which is
+infinite there. `GPU::Kernel.float_literal(f)` gives the text.
 
 **In GLSL** an `SFloat` buffer is `float a[]` and an `Int32` buffer is `int a[]`. `UInt8`
 and `UInt16` are read from packed 32-bit words, as mruby-gpu-narray stores them, so no
@@ -648,14 +670,15 @@ also be made without building mruby, by any mruby that has this gem:
 ruby tools/aot/gpu-kernel-aot --mruby /path/to/bin/mruby --out kernels.c app/main.rb
 ```
 
-The table holds the GLSL as mruby prints it, so it must be made with an mruby that
-prints numbers as the device's does. CRuby does not: `100.0 / 3` is `33.333333333333336`
-there and `33.3333333333333` in mruby. In a cross build (`MRuby::CrossBuild`) the host
-build's mruby traces the blocks, so the host build needs this gem and `mruby-bin-mruby`;
-`GPU_KERNEL_TRACER=/path/to/mruby` names another one. How mruby prints a number also
-depends on how it holds one: when the host build and the device's differ in
-`MRB_USE_FLOAT32`, `MRB_INT32` or the like, the build stops and asks for a tracer that is
-configured as the device's is.
+The table holds the GLSL as this gem prints it, so it is made with an mruby that has
+this gem: the tracer is the gem's Ruby. The numbers in the text are printed alike
+everywhere: an Integer as its digits, and a Float by the gem's core
+([Floats in the shader](#dtypes-and-the-elements-index)), not by `Float#to_s`. In a
+cross build (`MRuby::CrossBuild`) the host build's mruby traces the blocks, so the host
+build needs this gem and `mruby-bin-mruby`; `GPU_KERNEL_TRACER=/path/to/mruby` names
+another one. What a number is still depends on how mruby holds it: when the host build
+and the device's differ in `MRB_USE_FLOAT32`, `MRB_INT32` or the like, the build stops and
+asks for a tracer that is configured as the device's is.
 
 The table belongs to one version of this gem: when the gem changes the GLSL it prints,
 the table's kernels are no longer found, and they are compiled at run time again (or
@@ -665,8 +688,9 @@ whenever the programs, the gem, or one of `GPU_KERNEL_DTYPES`, `GLSLANG`,
 
 ### The table
 
-The table is plain C, described in [include/gpu_kernel_aot.h](include/gpu_kernel_aot.h).
-It is the same for the mruby gem and for any other program that links it.
+The table is plain C, described in [src/core/gpu_kernel_aot.h](src/core/gpu_kernel_aot.h),
+part of the gem's core. It is the same for the mruby gem and for any other program that
+links it.
 
 ```c
 typedef struct gpu_kernel_aot_entry {
@@ -687,16 +711,20 @@ extern const size_t gpu_kernel_aot_table_size;   /* the number of records */
   735 bytes for Example 1's kernel, next to 2,756 bytes of SPIR-V.
 - **The records** are in no particular order, and no GLSL appears twice. A lookup
   compares sizes, then bytes: `gpu_kernel_aot_find(glsl, size, &spirv_size, &damaged)`
-  in [src/gpu_kernel_aot.c](src/gpu_kernel_aot.c), which includes no mruby header.
+  in [src/core/gpu_kernel_aot.c](src/core/gpu_kernel_aot.c), which includes no mruby header.
 - **SPIR-V that has not the form of SPIR-V is not used.** A record is checked when it is
   found: the magic number, a whole header, and instructions whose lengths add up to the
   size. A record that fails (a file that was cut off, or edited) counts as a kernel that
   is not in the table, and a line on stderr says that the table is damaged. Without the
   check a driver is handed the bytes, and may crash on them.
-- **A program has exactly one definition** of the two symbols: the file the build step
-  writes, or [table/gpu_kernel_aot_empty.c](table/gpu_kernel_aot_empty.c), the table
-  with nothing in it. `mrbgem.rake` compiles one of them into this gem. A program that
-  is not built by mruby's `rake` links `src/gpu_kernel_aot.c` and one table file.
+- **A program has one table.** The core's default,
+  [src/core/gpu_kernel_aot_default.c](src/core/gpu_kernel_aot_default.c), is the table
+  with nothing in it, and its definitions are weak: the file the build step writes
+  defines the same symbols strongly, and wins wherever it is linked. `mrbgem.rake`
+  compiles one of the two into this gem, never both: mruby links its gems from a static
+  library, where the linker would take whichever it meets first. A program that is not
+  built by mruby's `rake` (a Spinel application, a program in plain C) links the core,
+  `src/core/*.c`, and its table file if it has one.
 - What the table does not hold: how the kernel is called (its buffers, its push
   constants, its dtypes). Those come from the Ruby side at run time, as they do for a
   kernel that is compiled then.
@@ -704,9 +732,10 @@ extern const size_t gpu_kernel_aot_table_size;   /* the number of records */
   for and does not compile against another.
 
 The rule that gives a `GPU.fuse` call its signature is in one place,
-`gpu_kernel_fuse_plan_make` in [src/gpu_kernel_fuse.c](src/gpu_kernel_fuse.c), also plain
-C. `GPU::Fused#call` and `#signature` use it with the arrays of a call, and the build
-step uses it through `GPU::Fused#signature_for`, with the shapes it read in the source:
+`gpu_kernel_fuse_plan_make` in [src/core/gpu_kernel_fuse.c](src/core/gpu_kernel_fuse.c),
+also part of the core. `GPU::Fused#call` and `#signature` use it with the arrays of a
+call, and the build step uses it through `GPU::Fused#signature_for`, with the shapes it
+read in the source:
 
 ```ruby
 low.signature_for(["f", [1, 256]], ["f", [256, 1]])   # => "2:bb", without arrays or a device
@@ -729,34 +758,44 @@ from a table file, for `GPU_KERNEL_TABLE`.
 mrblib/gpu_kernel.rb   Expr / Codegen / KernelContext / GPU.kernel / GPU.fuse / NArray#map, #map2, #sum, #dot
    │                   block -> expression tree -> GLSL (statements for loops, an expression for the rest)
    ▼
-src/gpu_kernel.c       GPU::Kernel: the table, or glslangValidator -> SPIR-V -> gpu_rt_pipeline -> gpu_rt_dispatch (2 or 3 buffers)
-   │                   GPU::Fused#call: shapes -> broadcast -> signature -> push constants -> gpu_rt_dispatch
-   │                   (the binding for mruby; src/gpu_kernel_aot.c and src/gpu_kernel_fuse.c are plain C:
-   │                   the lookup in the table, and the signature rule)
-   │
+src/gpu_kernel.c       the binding for mruby: GPU::Kernel and GPU::Fused, their arguments, the classes of
+   │                   the arrays, the exceptions; GPU::Kernel#variant and GPU::Fused#specialize run here
    ▼
-mruby-gpu-runtime      its C API, <gpu_runtime.h>:
-   ├─ gpu_rt_pipeline_create   the pipeline, from the SPIR-V
-   ├─ gpu_rt_buffer_check      the GPU::NArray passed in from Ruby
-   ├─ gpu_rt_buffer_create / gpu_rt_buffer_wrap   the result array
-   └─ gpu_rt_dispatch          into the batch the operators share
+src/core/              the core, plain C (gpu_kernel_core.h), which the binding for Spinel calls too:
+   │                   GPU::Kernel: the table, or glslangValidator -> SPIR-V -> pipeline -> dispatch (2 or 3 buffers)
+   │                   GPU::Fused#call: shapes -> broadcast -> signature -> push constants -> dispatch
+   │                   a Float's literal; the lookup in the table (gpu_kernel_aot.c), the signature rule
+   │                   (gpu_kernel_fuse.c)
+   ▼
+mruby-gpu-runtime      its core, <gpu_core.h> (src/core/gpu_core.h is a copy):
+   ├─ gpu_core_pipeline_create   the pipeline, from the SPIR-V
+   ├─ gpu_core_buffer_create     the result array
+   └─ gpu_core_dispatch          into the batch the operators share
+                       and its C API, <gpu_runtime.h>, for the binding: the GPU::NArray passed in from
+                       Ruby (gpu_rt_buffer_check), the result as one (gpu_rt_buffer_wrap), the
+                       exceptions (gpu_mrb_raise_last)
 ```
 
-This gem includes only [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime)'s
-`gpu_runtime.h` and does not call Vulkan itself. A kernel is dispatched through
-`gpu_rt_dispatch()`, so it is recorded into the same deferred batch as
-mruby-gpu-narray's built-in operators: `a.map { … }` queues one dispatch, and nothing is
-submitted until a result is read. mruby-gpu-narray supplies the `GPU::NArray` classes the
-kernels work on. The build fetches both gems unless `build_config.rb` already lists them.
+This gem reaches the GPU only through
+[mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime): the core calls the
+runtime's core, `gpu_core.h`, and the binding also its C API, `gpu_runtime.h`. It does not
+call Vulkan itself. A kernel is dispatched through `gpu_core_dispatch()`, so it is
+recorded into the same deferred batch as mruby-gpu-narray's built-in operators:
+`a.map { … }` queues one dispatch, and nothing is submitted until a result is read.
+mruby-gpu-narray supplies the `GPU::NArray` classes the kernels work on. The build fetches
+both gems unless `build_config.rb` already lists them.
 
 ## Verified on
 
-- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 333/333 tests pass,
-  and `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6) with a table.
-- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, with tables made on the Mac
-  (the Pi's own Ruby is 3.2 and has no Prism): 333/333 tests pass, with and without a
-  table; `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no
-  GLSL compiler in reach, and writes the same files as with the run-time compile.
+- **macOS** — Apple M6 GPU via MoltenVK, Vulkan 1.1, mruby 3.4.0 and 4.0.0: 378/378 tests pass,
+  with and without `GPU_CORE_GC_STRESS=1`, and `test/aot/run.sh` (17/17) and
+  `test/aot/damaged.sh` (6/6) with a table.
+- **Raspberry Pi 5** — V3D 7.1.10.2, Ubuntu 24.04, mruby 4.0.0, gcc 13.3, this gem at
+  7962b2f, with tables made on the Mac (the Pi's own Ruby is 3.2 and has no Prism):
+  378/378 tests pass, with and without `GPU_CORE_GC_STRESS=1`, and with a table;
+  `test/aot/run.sh` (17/17) and `test/aot/damaged.sh` (6/6); Example 1 runs with no GLSL
+  compiler in reach, and writes the same files as with the run-time compile. The core
+  alone builds with `-Wall -Werror`, and `test/core/plan_once.c` passes.
 
 ## License
 

@@ -381,6 +381,38 @@ assert_ary("a Ruby method that builds the expression is the way to reuse one", [
              GPU.fuse { |s, a, b| minus.call(a, b) * s }.call(2.0, GPU::SFloat[10, 20], GPU::SFloat[1, 2]).to_a
            end)
 
+# Finding a call's kernel can run Ruby: #specialize, and the default of the
+# Hash in @kernels, which a subclass may give one. That Ruby can call another
+# GPU::Fused, which plans a call of its own. The call plans again after the
+# lookup, so it dispatches its own arguments, and not the other call's,
+# which may be gone (under GPU_CORE_GC_STRESS=1 they were, and the dispatch
+# read freed memory).
+class LazyFused < GPU::Fused
+  def initialize(*args)
+    super
+    @kernels = Hash.new { |h, sig| h[sig] = specialize(sig) }
+  end
+end
+class WarmFused < GPU::Fused
+  OTHER = GPU.fuse { |x| x * 100 }
+  attr_reader :warmed
+  def initialize(*args)
+    super
+    @kernels = Hash.new do |h, sig|
+      @warmed = OTHER.call(GPU::SFloat[7, 8, 9, 10]).to_a
+      h[sig] = specialize(sig)
+    end
+  end
+end
+assert_ary("a GPU::Fused whose @kernels has a default", [2.0, 3.0, 4.0, 5.0],
+           LazyFused.new(GPU.fuse { |x| x + 1 }.expr, 1).call(GPU::SFloat[1, 2, 3, 4]).to_a)
+warm = WarmFused.new(GPU.fuse { |x| x + 1 }.expr, 1)
+assert_ary("a default that calls another GPU::Fused first: the call is still its own",
+           [2.0, 3.0, 4.0, 5.0], warm.call(GPU::SFloat[1, 2, 3, 4]).to_a)
+assert_ary("...and so is the other one", [700.0, 800.0, 900.0, 1000.0], warm.warmed)
+assert_ary("...and the next call, which finds the kernel", [2.0, 3.0, 4.0, 5.0],
+           warm.call(GPU::SFloat[1, 2, 3, 4]).to_a)
+
 # Infinity and NaN have no GLSL literal. Only storing them is checked: what
 # arithmetic does with them is the device's (x + Infinity is 0.0 on Metal).
 inf = Float::INFINITY
@@ -995,6 +1027,75 @@ assert_true("it says that glslang made it", late.precompiled? == false &&
             GPU::Kernel.aot_misses == aot_misses + 3 && GPU::Kernel.aot_hits == aot_hits,
             [late.precompiled?, GPU::Kernel.aot_misses, GPU::Kernel.aot_hits].inspect)
 GPU::Kernel.aot_mode = aot_mode
+
+# ---- float literals ----
+# The core prints a Float into the GLSL (gpu_kn_float_literal), so the text,
+# which is in the GLSL and in what the kernel cache is keyed by, is the same
+# in both forms of the gem: the float32 nearest to the Float, with all its
+# digits when it is a whole number below 1e15, and otherwise as the shortest
+# decimal that reads back as it. The text depends on the float32 alone.
+[
+  [0.01, "0.01"], [1.0, "1.0"], [0.0, "0.0"], [-0.0, "-0.0"], [2.5, "2.5"], [255.0, "255.0"],
+  [0.1, "0.1"], [0.0001, "0.0001"], [1.0e-5, "1.0e-05"], [-1.5e-7, "-1.5e-07"],
+  [16777217.0, "16777216.0"], [4294967295.0, "4294967296.0"], [123456789.123, "123456792.0"],
+  [1099511627776.0, "1099511627776.0"], [1.0e15, "999999986991104.0"], [1.0e16, "1.0e+16"],
+  [100.0 / 3, "33.333332"], [1.0 / 3, "0.33333334"], [1.0 / 255, "0.003921569"],
+  [3.5e38, "uintBitsToFloat(0x7F800000u)"], [-1.0 / 0, "uintBitsToFloat(0xFF800000u)"],
+  [0.0 / 0, "uintBitsToFloat(0x7FC00000u)"], [1.0e-46, "0.0"], [2, "2.0"]
+].each do |value, text|
+  assert_true("the literal of #{value.inspect} is #{text}", GPU::Kernel.float_literal(value) == text,
+              GPU::Kernel.float_literal(value).inspect)
+end
+# At a power of two the float32 values below are closer together than those
+# above, and the nearest decimal of a length can miss where the one on the
+# other side of the float32 reads back: the nearest of 8 digits to 2**87 is
+# 1.5474250e+26, which does not read back as it, and 1.5474251e+26 does.
+[[2.0**87, "1.5474251e+26"], [2.0**90, "1.2379401e+27"], [2.0**-96, "1.2621775e-29"]].each do |value, text|
+  [[value, text], [-value, "-" + text]].each do |v, t|
+    assert_true("the literal of #{v.inspect} is the shortest, #{t}", GPU::Kernel.float_literal(v) == t,
+                GPU::Kernel.float_literal(v).inspect)
+  end
+end
+assert_true("two Floats with one float32 have one text (16777217.0 and 16777216.0)",
+            GPU::Kernel.float_literal(16777217.0) == GPU::Kernel.float_literal(16777216.0),
+            [GPU::Kernel.float_literal(16777217.0), GPU::Kernel.float_literal(16777216.0)].inspect)
+assert_true("...and share one cached kernel (0.1 and 0.1000000001)",
+            GPU.kernel { |x| x * 0.1 }.equal?(GPU.kernel { |x| x * 0.1000000001 }),
+            "got two distinct kernel objects")
+assert_true("a block's GLSL has the core's literal (100.0 / 3 -> 33.333332)",
+            GPU.kernel_source { |x| x + 100.0 / 3 }.include?("b[idx] = (x + 33.333332);"),
+            GPU.kernel_source { |x| x + 100.0 / 3 })
+assert_true("and so has the traced tree",
+            GPU::KernelContext.new.instance_exec(GPU::Expr.new(:var, ["x"])) { |x| x * (1.0 / 3) }
+              .inspect == "(* x 0.33333334)")
+assert_array("the kernel computes with that float32", GPU::SFloat,
+             GPU::SFloat[34.333332, 35.333332].to_a, GPU::SFloat[1, 2].map { |x| x + 100.0 / 3 })
+assert_raise("float_literal takes a number", TypeError) { GPU::Kernel.float_literal(nil) }
+
+# The float32 with the bits 0x15ae43fd: its shortest decimal, 7.038531e-26,
+# reads back as it straight into a float32, but glslang reads a literal into a
+# double and then rounds, and gets 0x15ae43fe. One more digit reads back as it
+# both ways.
+float_bits = lambda { |f| [f].pack("e").unpack("V")[0] }
+near_middle = [0x15ae43fd].pack("V").unpack("e")[0]
+assert_true("a literal reads back as its float32 through a double too (0x15ae43fd)",
+            GPU::Kernel.float_literal(near_middle) == "7.0385307e-26",
+            GPU::Kernel.float_literal(near_middle))
+assert_true("and the kernel computes with that float32",
+            float_bits.(GPU::SFloat[1].map { |x| x * 0.0 + near_middle }.to_a[0]) == 0x15ae43fd,
+            "0x%08x" % float_bits.(GPU::SFloat[1].map { |x| x * 0.0 + near_middle }.to_a[0]))
+# 1 + 3 * 2**-24 is halfway between two float32 values, and is rounded to the
+# even one, 0x3f800002, as GPU::SFloat stores it. A kernel computes with the
+# same float32.
+halfway = 1.0 + 3.0 * 2.0**-24
+assert_true("a Float halfway between two float32 values is the even one (1.0000002)",
+            GPU::Kernel.float_literal(halfway) == "1.0000002", GPU::Kernel.float_literal(halfway))
+[["map", lambda { GPU::SFloat[0].map { |x| x + halfway } }],
+ ["GPU.fuse", lambda { GPU.fuse { |x| x + halfway }.(GPU::SFloat[0]) }]].each do |how, run|
+  got = float_bits.(run.call.to_a[0])
+  assert_true("#{how} computes with the float32 that GPU::SFloat stores for the Float",
+              got == float_bits.(GPU::SFloat[halfway].to_a[0]), "0x%08x" % got)
+end
 
 # ---- summary ----
 puts
