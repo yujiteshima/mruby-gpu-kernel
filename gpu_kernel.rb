@@ -164,17 +164,13 @@ module GPU
     #                        reduce_code = 0, shape = 0) -> GPU::Kernel
     def self.compile_ex(glsl, in_dtypes, out_dtypes, reduce = 0, shape = 0)
       source = Kernel.string_arg(glsl)
-      unless in_dtypes.is_a?(Array)
-        raise TypeError, "compile_ex in_dtypes expects an Array of dtype codes, got #{in_dtypes.class}"
-      end
-      unless out_dtypes.is_a?(Array)
-        raise TypeError, "compile_ex out_dtypes expects an Array of dtype codes, got #{out_dtypes.class}"
-      end
+      in_d = Kernel.array_arg(in_dtypes)
+      out_d = Kernel.array_arg(out_dtypes)
       r = NArray.integer_arg(reduce)
       s = NArray.integer_arg(shape)
       GPU::KNative.gpu_kn_dtypes_reset
-      Kernel.stage_dtype_array(in_dtypes, false, "compile_ex in_dtypes")
-      Kernel.stage_dtype_array(out_dtypes, true, "compile_ex out_dtypes")
+      Kernel.stage_dtype_array(in_d, false, "compile_ex in_dtypes")
+      Kernel.stage_dtype_array(out_d, true, "compile_ex out_dtypes")
       handle = GPU::KNative.gpu_kn_compile_ex(source, source.bytesize, r, s)
       Kernel.raise_compile_failure if handle == nil
       Kernel.wrap(self, handle, source)
@@ -184,14 +180,12 @@ module GPU
     #                             shape = 0) -> GPU::Kernel
     def self.compile_axis_ex(glsl, in_dtypes, reduce, axis, shape = 0)
       source = Kernel.string_arg(glsl)
-      unless in_dtypes.is_a?(Array)
-        raise TypeError, "compile_axis_ex in_dtypes expects an Array of dtype codes, got #{in_dtypes.class}"
-      end
+      in_d = Kernel.array_arg(in_dtypes)
       r = NArray.integer_arg(reduce)
       a = NArray.integer_arg(axis)
       s = NArray.integer_arg(shape)
       GPU::KNative.gpu_kn_dtypes_reset
-      Kernel.stage_dtype_array(in_dtypes, false, "compile_axis_ex in_dtypes")
+      Kernel.stage_dtype_array(in_d, false, "compile_axis_ex in_dtypes")
       if GPU::KNative.gpu_kn_dtypes_add_out(GPU::Native::GPU_CORE_DTYPE_FLOAT32) != 0
         GPU::KNative.gpu_kn_dtypes_reset
         GPU.raise_last
@@ -207,11 +201,9 @@ module GPU
       source = Kernel.string_arg(glsl)
       a = NArray.integer_arg(arrays)
       w = NArray.integer_arg(words)
-      unless out_dtypes.is_a?(Array)
-        raise TypeError, "compile_fused_ex out_dtypes expects an Array of dtype codes, got #{out_dtypes.class}"
-      end
+      out_d = Kernel.array_arg(out_dtypes)
       GPU::KNative.gpu_kn_dtypes_reset
-      Kernel.stage_dtype_array(out_dtypes, true, "compile_fused_ex out_dtypes")
+      Kernel.stage_dtype_array(out_d, true, "compile_fused_ex out_dtypes")
       handle = GPU::KNative.gpu_kn_compile_fused_ex(source, source.bytesize, a, w)
       Kernel.raise_compile_failure if handle == nil
       Kernel.wrap(self, handle, source)
@@ -553,6 +545,12 @@ module GPU
     def self.string_arg(v)
       return v if v.is_a?(String)
       raise TypeError, "#{NArray.value_name(v)} cannot be converted to String"
+    end
+
+    # An argument that the binding for mruby reads with mrb_get_args "A".
+    def self.array_arg(v)
+      return v if v.is_a?(Array)
+      raise TypeError, "#{NArray.value_name(v)} cannot be converted to Array"
     end
 
     # What #variant returned, which the binding for mruby reads as a kernel

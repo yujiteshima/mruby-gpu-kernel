@@ -24,9 +24,9 @@ GPU::SFloat
 GPU::UInt16
 [[11, 22], [13, 24]]
 [[10, 20], [10, 20]]
-TypeError: compile_ex in_dtypes expects an Array of dtype codes, got String
-TypeError: compile_ex out_dtypes expects an Array of dtype codes, got String
-TypeError: compile_fused_ex out_dtypes expects an Array of dtype codes, got String
+TypeError: String cannot be converted to Array
+TypeError: String cannot be converted to Array
+TypeError: String cannot be converted to Array
 == axis reductions
 [10, 14, 18]
 [9, 18]
@@ -39,7 +39,7 @@ TypeError: compile_fused_ex out_dtypes expects an Array of dtype codes, got Stri
 0
 18
 [15, 21, 27]
-TypeError: compile_axis_ex in_dtypes expects an Array of dtype codes, got String
+TypeError: String cannot be converted to Array
 IndexError: axis 2 is out of bounds for an array of 2 dimensions
 TypeError: axis must be an Integer or nil, got Float
 ArgumentError: axis: requires reduce: (:sum, :min or :max)
