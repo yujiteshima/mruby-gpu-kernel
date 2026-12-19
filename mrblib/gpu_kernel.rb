@@ -1160,10 +1160,15 @@ module GPU
     end
 
     # na.sum { |x| x * 2 + 1 } -- expression and reduction in one dispatch.
-    # Without a block this is the C implementation from mruby-gpu-narray.
+    # Without a block this is the sum of mruby-gpu-narray, and the arguments
+    # go to it, such as the axis: that mruby-gpu-narray#16 asks for. With a
+    # block the sum is over every element, and it takes no arguments.
     alias sum_without_block sum
-    def sum(&block)
-      return sum_without_block unless block
+    def sum(*args, **kw, &block)
+      return sum_without_block(*args, **kw) unless block
+      unless args.empty? && kw.empty?
+        raise ArgumentError, "sum with a block adds every element; it takes no arguments"
+      end
       GPU.kernel_for(GPU.trace_tree(1, &block), 1, :sum, [GPU.dtype_code(self)]).call(self)
     end
 
