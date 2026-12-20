@@ -166,6 +166,32 @@ int main(void) {
   check("call_check_axis rejects NULL kernel",
         gpu_kn_call_check_axis(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
 
+  /* Complex dtype validation paths that need no device. */
+  check("gpu_kn_buffer_dtype(NULL) is FLOAT32",
+        gpu_kn_buffer_dtype(NULL) == GPU_CORE_DTYPE_FLOAT32);
+  gpu_kn_dtypes_reset();
+  check("dtypes_add_in accepts COMPLEX64",
+        gpu_kn_dtypes_add_in(GPU_KN_DTYPE_COMPLEX64) == 0);
+  check("dtypes_add_out accepts COMPLEX64",
+        gpu_kn_dtypes_add_out(GPU_KN_DTYPE_COMPLEX64) == 0);
+  check("dtypes_add_in rejects out-of-range dtype 5",
+        gpu_kn_dtypes_add_in(GPU_KN_DTYPE_COUNT) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_dtypes_reset();
+  gpu_kn_args_reset();
+  check("args_add_shape accepts 3-D complex",
+        gpu_kn_args_add_shape(GPU_KN_DTYPE_COMPLEX64, 3, 2, 3, 4, 0) == 0 &&
+        gpu_kn_fuse_plan(0) == 0 && strcmp(gpu_kn_fuse_signature(), "0:e:c") == 0);
+  gpu_kn_args_reset();
+  check("args_add_shape rejects 4-D complex",
+        gpu_kn_args_add_shape(GPU_KN_DTYPE_COMPLEX64, 4, 2, 2, 2, 2) == -1 &&
+        gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+  gpu_kn_args_reset();
+  check("fuse plan mixes complex and real broadcast into 2:eb:cf",
+        gpu_kn_args_add_shape(GPU_KN_DTYPE_COMPLEX64, 2, 4, 8, 0, 0) == 0 &&
+        gpu_kn_args_add_shape(GPU_CORE_DTYPE_FLOAT32, 1, 8, 0, 0, 0) == 0 &&
+        gpu_kn_fuse_plan(0) == 0 && strcmp(gpu_kn_fuse_signature(), "2:eb:cf") == 0);
+
   gpu_kn_outputs_reset();
   gpu_kn_call_args_reset();
   gpu_kn_args_reset();

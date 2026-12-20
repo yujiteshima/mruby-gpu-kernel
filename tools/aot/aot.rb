@@ -51,18 +51,21 @@ end
 module GPUKernelAOT
   class Error < StandardError; end
 
-  LETTERS = "fbwi".freeze   # float32, uint8, uint16, int32: the order of GPU::TYPES
-  DTYPE_LETTER = { SFloat: "f", UInt8: "b", UInt16: "w", Int32: "i" }.freeze
+  LETTERS = "fbwic".freeze   # float32, uint8, uint16, int32, complex64: the order of GPU::TYPES
+  DTYPE_LETTER = { SFloat: "f", UInt8: "b", UInt16: "w", Int32: "i", SComplex: "c" }.freeze
 
   # Operators a block may use on a value.
   OPERATORS = %i[+ - * / > < >= <= == != & | ! -@ []].freeze
+
+  # Zero-argument methods on a traced value (complex parts, conjugate, abs, angle).
+  VALUE_METHODS = %i[real imag conj conjugate abs angle].freeze
 
   # Constants of Ruby itself that a block may read.
   CONSTANTS = %w[Math::PI Math::E Float::INFINITY Float::NAN Float::EPSILON].freeze
 
   # Methods that give an array of the receiver's dtype, and of its shape.
   KEEP_DTYPE = %i[reshape seq fill dup flatten transpose].freeze
-  KEEP_SHAPE = %i[seq fill dup].freeze
+  KEEP_SHAPE = %i[seq fill dup rfft fft ifft fft2 ifft2 conj conjugate real imag abs].freeze
 
   # A place in a program that makes kernels.
   #   kind      :fuse, :kernel, :map, :map2, :sum or :dot
@@ -297,8 +300,11 @@ module GPUKernelAOT
           # v[0] is an argument of a |*v| block. Anything else that is indexed
           # is not a number: `rows.map { |r| r[2] }` is ordinary Ruby.
           problems << "it indexes a value"
-        elsif OPERATORS.include?(node.name)
+        elsif OPERATORS.include?(node.name) ||
+              (VALUE_METHODS.include?(node.name) && arguments(node).empty?)
           check(node.receiver, bound, prelude, problems, depth)
+        elsif gpu?(node.receiver) && node.name == :complex
+          nil
         else
           problems << "it calls #{node.name} on a value"
         end
@@ -438,7 +444,8 @@ module GPUKernelAOT
       letter = dtype_class(receiver)     # GPU::UInt8.new(...), .zeros, .cast, [...]
       return letter if letter
       return dtype_class(arguments(node)[0]) if node.name == :cast_to && arguments(node).size == 1
-      return "f" if node.name == :real && arguments(node).empty?
+      return "c" if %i[rfft fft ifft fft2 ifft2 conj conjugate].include?(node.name)
+      return "f" if %i[real imag abs].include?(node.name) && arguments(node).empty?
       return dtype_of(receiver, depth + 1) if KEEP_DTYPE.include?(node.name)
       nil
     end
@@ -603,7 +610,8 @@ module GPUKernelAOT
           next [a] if a.is_a?(String)
           letters = a && a[0] ? [a[0]] : @dtypes
           shapes = a && a[1] ? [a[1]] : shapes_for.call(i)
-          arrays = letters.product(shapes).map { |l, s| describe(l, s) }
+          arrays = letters.product(shapes).reject { |l, s| l == "c" && s.size > 3 }
+                          .map { |l, s| describe(l, s) }
           a.nil? ? arrays + ["0.5", "1"] : arrays
         end
         requests.concat(options[0].product(*options[1..]))
@@ -817,7 +825,7 @@ module GPUKernelAOT
           begin
             if codes.size == inputs
               types = codes.map { |c| GPU::TYPES[c] }
-              emit(codes.map { |c| "fbwi"[c] }.join, GPU::Kernel.build(tree, inputs, reduce, types)[0])
+              emit(codes.map { |c| "fbwic"[c] }.join, GPU::Kernel.build(tree, inputs, reduce, types)[0])
             end
           rescue StandardError => e
             skip(e, quiet)

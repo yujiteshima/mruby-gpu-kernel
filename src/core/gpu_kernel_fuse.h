@@ -19,9 +19,9 @@
  *      where the stride of a broadcast dimension is 0
  *
  * When some argument is not float32, a third part gives each argument's
- * dtype: f, b, w or i for float32, uint8, uint16 and int32 ("0:es:bi"). A
- * number is `i`, an int in the shader, when it is an Integer, and `f`, a
- * float, when it is a Float.
+ * dtype: f, b, w, i or c for float32, uint8, uint16, int32 and complex64
+ * ("0:es:bi", "0:e:c", "2:eb:cf"). A number is `i`, an int in the shader,
+ * when it is an Integer, and `f`, a float, when it is a Float.
  *
  * <rank> is the result's number of dimensions when some argument is `b` or
  * the block reads index(d), and 0 otherwise, because only they need the
@@ -59,7 +59,7 @@ typedef struct gpu_kernel_fuse_arg {
   gpu_kernel_fuse_kind kind;
   float number;       /* a Float's value */
   long long integer;  /* an Integer's value */
-  int dtype;          /* an array's: 0 .. 3 for float32, uint8, uint16, int32 */
+  int dtype;          /* an array's: 0 .. 4 for float32, uint8, uint16, int32, complex64 */
   uint32_t ndim;      /* an array's dimensions, 1 .. GPU_KERNEL_FUSE_MAX_DIMS */
   uint32_t shape[GPU_KERNEL_FUSE_MAX_DIMS];
   size_t count;       /* an array's elements */

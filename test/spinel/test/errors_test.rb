@@ -57,7 +57,7 @@ puts error_of { k.call(a.dup) }
 k2 = GPU.kernel { |x, y| x + y }
 puts error_of { k2.call(a, GPU::SFloat[1, 2, 3]) }
 puts error_of { k2.call(a, GPU::SFloat.zeros(2, 1)) }
-puts error_of { k2.call(a, c) }
+puts error_of { k2.call(GPU::SFloat.zeros(2, 2), c) }
 puts error_of { k2.call(a, 2.0) }
 puts error_of { k.call(GPU::UInt8[1, 2]) }
 plus_one = GPU.fuse { |x| x + 1.0 }
@@ -94,7 +94,11 @@ puts GPU::Kernel.aot_mode.inspect
 puts "== GPU.kernel and the tracer"
 puts error_of { GPU.kernel(reduce: :avg) { |x| x } }
 puts error_of { GPU.kernel { |x, y, z| x } }
-puts error_of { GPU.kernel(dtypes: [GPU::SComplex]) { |x| x } }
+puts error_of { GPU.kernel(dtypes: [String]) { |x| x } }
+puts error_of { GPU.kernel(dtypes: [GPU::SComplex]) { |x| where(x < 1.0, x, 0) } }
+puts error_of { GPU.kernel(dtypes: [GPU::SComplex]) { |x| float(x) } }
+puts error_of { GPU.kernel(dtypes: [GPU::SComplex]) { |x| sin(x) } }
+puts error_of { GPU.kernel(reduce: :sum) { |x| x }.call(c) }
 puts error_of { GPU.kernel { |x| x > 1.0 } }
 puts error_of { GPU.kernel { |x| iterate(x, 2.5) { |g, i| g } } }
 puts error_of { GPU.kernel { |x| iterate(x, -1) { |g, i| g } } }
@@ -108,7 +112,7 @@ puts error_of { f.call(a) }
 puts error_of { f.call(a, a, a) }
 puts error_of { f.call(a, "x") }
 puts error_of { f.call(a, nil) }
-puts error_of { f.call(a, c) }
+puts error_of { f.call(GPU::SFloat.zeros(1, 1, 2, 2), c) }
 puts error_of { f.call(a, 2**64) }
 puts error_of { f.call(a, a.dup) }
 puts error_of { f.call(a, GPU::SFloat[1, 2, 3]) }
@@ -131,7 +135,9 @@ puts error_of { f.signature_for(["f", [-1]], 1) }
 puts error_of { f.signature_for(["f", [2, 2.0]], 1) }
 puts error_of { f.signature_for(["f", [4294967296]], 1) }
 puts error_of { f.signature_for(["f", [65536, 65536]], 1) }
+puts error_of { f.signature_for(["c", [1, 2, 3, 4]], 1) }
 puts error_of { f.signature_for(["f", [2, 3]], ["f", [4, 3]]) }
 puts error_of { f.signature_for(2**64, 1) }
 puts f.signature_for(["f", [2, 3]], 1.5)
 puts f.signature_for(["b", [256, 1]], ["w", [1, 256]])
+puts f.signature_for(["c", [2, 3]], ["f", [3]])

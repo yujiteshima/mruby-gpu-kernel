@@ -128,9 +128,12 @@ The NumPy and CuPy names for these are in [docs/numpy-mapping.md](docs/numpy-map
 Inside a block you have GLSL's element-wise built-ins under their GLSL names: `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`, `log`,
 `log2`, `sqrt`, `inversesqrt`, `abs`, `sign`, `floor`, `ceil`, `fract`, `radians`,
-`degrees`, `min`, `max`, `pow`, `mod`, `step`, `clamp`, `mix`, `smoothstep`. You also
-have the element's position (`index`, `row`, `col`) and the conversions `float`, `uint8`,
-`uint16` and `int32`: see "Dtypes and the element's index".
+`degrees`, `min`, `max`, `pow`, `mod`, `step`, `clamp`, `mix`, `smoothstep`. For
+complex expressions (`GPU::SComplex`), you also have `real`, `imag`, `conj`
+(`conjugate`), `abs`, `angle` (both as methods `c.abs` and functions `abs(c)`), and
+`complex(re, im)` (or `GPU.complex(re, im)`). You also have the element's position
+(`index`, `row`, `col`) and the conversions `float`, `uint8`, `uint16` and `int32`:
+see "Dtypes and the element's index".
 
 ### Control flow: where and iterate
 
@@ -186,12 +189,15 @@ promotion rules, applied at each operation:
 
 | In the block | Result |
 |---|---|
-| anything with an `SFloat` element or a Float (`x * 0.5`) | `SFloat` |
+| anything with a `GPU::SComplex` element or `complex(re, im)` | `SComplex` (real operands promote to `(x, +0.0)`) |
+| `c.real`, `c.imag`, `c.abs`, `c.angle` of a `GPU::SComplex` | `SFloat` |
+| `c.conj` / `c.conjugate` of a `GPU::SComplex` | `SComplex` |
+| anything real with an `SFloat` element or a Float (`x * 0.5`) | `SFloat` |
 | `UInt8` with `UInt16` | `UInt16` |
 | `UInt8` or `UInt16` with `Int32` | `Int32` |
 | an integer element with an Integer (`x + 1`) | the element's dtype |
-| `sin`, `sqrt`, `pow`, ... of anything | `SFloat` |
-| `abs`, `sign`, `min`, `max`, `clamp` | the dtype of their arguments |
+| `sin`, `sqrt`, `pow`, ... of any real expression | `SFloat` |
+| `abs`, `sign`, `min`, `max`, `clamp` of real expressions | the dtype of their arguments |
 | `where(cond, a, b)` | the wider of `a` and `b`; the condition does not count |
 | `float(e)`, `uint8(e)`, `uint16(e)`, `int32(e)` | that dtype |
 | numbers alone (`7`, `index`, `row * 10 + col`) | the first array's dtype |
@@ -288,11 +294,45 @@ void main() {
 that variant once. `GPU.fuse` puts the dtypes into the signature (`"0:es:bi"`: a `UInt8`
 array and an Integer).
 
-**No complex numbers.** A block's elements are real. A `GPU::SComplex` raises
-`TypeError` in `map`, `map2`, `GPU.kernel` and `dot`, as in `GPU.fuse` (and `sum` of one
-is mruby-gpu-narray's `NoMethodError`): its
-buffer is float32 with a last dimension of 2, so as a float32 array its real and
-imaginary parts would be separate elements. Take `#real` or `#magnitude` first.
+**Complex arrays (`GPU::SComplex`).** Traced blocks (`GPU.fuse`, `GPU.kernel`, `map`,
+`map2`) accept `GPU::SComplex` arrays (1 to 3 logical dimensions; stored as interleaved
+`(re, im)` float32 pairs and declared as `vec2` buffers in GLSL) alongside real arrays
+and scalars:
+
+```ruby
+# Example 2: phase-only correlation cross-power spectrum in a single dispatch
+cross_norm = GPU.fuse { |x, y| c = x * y.conj; c / (c.abs + 1e-12) }
+norm = cross_norm.call(fa, fb)        # GPU::SComplex, 1 dispatch
+
+# Or normalize a precomputed cross-spectrum, or mix complex with a real mask:
+GPU.fuse { |c| c / (c.abs + 1e-12) }.call(cross)
+GPU.fuse { |c, m| c * m }.call(cross, mask)
+GPU.fuse { |c| [c.conj, c.abs] }.call(cross)         # [GPU::SComplex, GPU::SFloat]
+GPU.fuse { |re, im| complex(re, im) }.call(r, i)     # GPU::SComplex from real arrays
+```
+
+- **Operations on complex expressions:** `real`, `imag`, `abs`, `angle` (producing
+  `GPU::SFloat`), `conj` / `conjugate`, unary `-`, binary `+`, `-`, `*`, `/` (with
+  complex, real array, `Float`, or `Integer` operands on either side of an `Expr`),
+  `==` / `!=`, `where(cond, a, b)`, `iterate`, and `complex(re, im)` / `complex(re)`
+  (also `GPU.complex(re, im)`). Methods (`c.abs`, `c.conj`, `c.real`, `c.imag`,
+  `c.angle`) and functions (`abs(c)`, `conj(c)`, `real(c)`, `imag(c)`, `angle(c)`) are
+  equivalent and also work on real expressions, so a `GPU.kernel` without `dtypes:` can
+  specialize for `GPU::SComplex` on call.
+- **NumPy / `mruby-gpu-narray` semantics:** generated GLSL helpers match
+  `mruby-gpu-narray/shader/complex.comp` and NumPy's `complex64` loops: `precise`
+  prevents FMA contraction (`z * z.conj` has an exact `0.0` imaginary part), `complex /
+  complex` and `real / complex` use Smith's division (avoiding overflow/underflow at
+  `1e20` / `1e-20`, with `0+0i` divisor dividing each part by `+0`), `complex * real`
+  and `complex / real` scale both parts, and `abs` uses overflow/underflow-safe `hypot`
+  (`+Inf` for an infinite part even next to `NaN`).
+- **Limits & errors:** ordering comparisons (`<`, `>`, `<=`, `>=`), bitwise ops,
+  integer/float casts (`float(z)`, `uint8(z)`, ...), real-only math built-ins
+  (`sin(z)`, `sqrt(z)`, `min(z, ...)`, ...), `dot`, and reductions whose block returns a
+  complex expression raise `TypeError` (reductions with a real output such as
+  `GPU.kernel(reduce: :sum) { |c| c.abs }` work). A complex output has 1 to 3
+  dimensions; a 4-D shape raises `GPU::ShapeError`. `GPU::SComplex#sum` remains
+  `mruby-gpu-narray`'s `NoMethodError`.
 
 **Reductions are float32.** `a.sum { |x| ... }` and `GPU.kernel(reduce:)` compute the
 block's value for each element as `map` would, convert it to a float and sum the floats;
@@ -414,7 +454,8 @@ using it inside another block raises `ArgumentError`, because its variables are 
 other block's parameters. To share part of an expression, share a Ruby method or lambda
 that builds it.
 
-**Dtypes.** The arrays are `GPU::SFloat`, `GPU::UInt8`, `GPU::UInt16` or `GPU::Int32`,
+**Dtypes.** The arrays are `GPU::SFloat`, `GPU::UInt8`, `GPU::UInt16`, `GPU::Int32` or
+`GPU::SComplex` (signature letters `f`, `b`, `w`, `i`, `c` — e.g. `"0:e:c"`, `"2:eb:cf"`),
 in any mix, and the result has the dtype of the block's expression, as in "Dtypes and
 the element's index". A number passed as an argument is what the same number written in the
 block would be: a Float is a float, and an Integer is a number without a dtype (see
@@ -423,8 +464,8 @@ integer division that `int32(x) / 2` is, and `.call(a, 2.0)` a float division. A
 Integer argument must fit in 32 bits (`RangeError`); pass a larger one as a Float. The
 shader takes an Integer as an `int` push constant and a Float as a `float`, so calls
 with `2` and with `2.0` in one place are two kernels of the fused object (signatures
-`"0:es:fi"` and `"0:es"`). A `GPU::SComplex`, and
-an argument that is neither an array nor a number, raise `TypeError`.
+`"0:es:fi"` and `"0:es"`). An argument that is neither an array nor a number raises
+`TypeError`.
 
 **How it relates to `map` and `GPU.kernel`.** All three trace the block with the same
 `GPU::Expr`, print it with the same code generator, and offer the same vocabulary
@@ -556,9 +597,11 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
   finite values use the shortest decimal that round-trips back to that float32; infinity
   and NaN use `uintBitsToFloat`). Reductions compute in float32 and take a single output
   expression.
-- **No broadcasting in `map2` / `GPU.kernel`, and no complex arrays in traced blocks.**
-  Use `GPU.fuse` to broadcast. A `GPU::SComplex` raises `TypeError` in traced blocks
-  (take `#real` or `#magnitude` first, or use `GPU::RawKernel`).
+- **No broadcasting in `map2` / `GPU.kernel`, and complex outputs are 1–3D.**
+  Use `GPU.fuse` to broadcast. `GPU::SComplex` arrays are stored as float32 buffers of
+  shape `S + [2]`, so complex arrays and complex outputs have at most 3 logical
+  dimensions (`GPU::ShapeError` for 4-D). Ordering comparisons, real-only math
+  functions, casts, and complex-valued reductions raise `TypeError`.
 - **Error classes.** A shader that fails to compile raises `GPU::CompileError` carrying
   glslang's own message, and mismatched or unbroadcastable shapes raise
   `GPU::ShapeError` (an `ArgumentError`). Both are `GPU::Error` subclasses from
@@ -712,7 +755,7 @@ That is six kernels where the program uses one. Each costs about 2 to 3 KB in th
 binary, so it is worth writing the call so that the source tells (`gain = 0.5`, or
 `.reshape` with the sizes). An array whose dtype the source does not tell is taken as
 float32; `GPU_KERNEL_DTYPES=f,b` (letters as in a [signature](#gpufuse-whole-arrays-broadcast):
-`f`, `b`, `w`, `i`) compiles for others as well. A shape that is written is kept, and
+`f`, `b`, `w`, `i`, `c`) compiles for others as well. A shape that is written is kept, and
 an array whose shape is not is given shapes that go with it, of as many dimensions or one
 more. Where no shape is written at all, up to two dimensions are tried.
 

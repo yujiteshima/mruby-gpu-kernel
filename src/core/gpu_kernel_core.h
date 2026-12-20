@@ -76,6 +76,18 @@ int64_t gpu_kn_max_storage_buffers(void);
 /* How a reduction combines its partials: GPU::Kernel::REDUCE's codes. */
 enum { GPU_KN_REDUCE_NONE = 0, GPU_KN_REDUCE_SUM, GPU_KN_REDUCE_MIN, GPU_KN_REDUCE_MAX };
 
+/* Kernel dtype codes: 0..3 match gpu_core_dtype (FLOAT32, UINT8, UINT16,
+ * INT32), and 4 is complex float32 (GPU::SComplex: a float32 buffer of
+ * shape S + [2] tagged with GPU_KN_TAG_COMPLEX, matching mruby-gpu-narray's
+ * GPU_NA_TAG_COMPLEX). */
+#define GPU_KN_DTYPE_COMPLEX64 4
+#define GPU_KN_DTYPE_COUNT     5
+#define GPU_KN_TAG_COMPLEX     1u
+
+/* Effective kernel dtype of a buffer: GPU_KN_DTYPE_COMPLEX64 when the buffer
+ * carries GPU_KN_TAG_COMPLEX, else gpu_core_buffer_dtype(buf). */
+long gpu_kn_buffer_dtype(const gpu_core_buffer *buf);
+
 /* GLSL source of `glsl_size` bytes -> a kernel of GPU.kernel, map, map2,
  * sum and dot: `inputs` arrays (1 or 2) and one result, the result array or
  * the partials of a reduction (`reduce`, GPU_KN_REDUCE_ ...). `in_dtypes`

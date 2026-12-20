@@ -36,8 +36,11 @@
 /* The class mruby-gpu-narray has for a dtype. Looked up, not kept: the
  * classes are that gem's. */
 static struct RClass *dtype_class(mrb_state *mrb, long dtype) {
-  static const char *const names[GPU_CORE_DTYPE_COUNT] = { "SFloat", "UInt8", "UInt16", "Int32" };
-  return mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), names[dtype & 3]);
+  static const char *const names[GPU_KN_DTYPE_COUNT] = {
+    "SFloat", "UInt8", "UInt16", "Int32", "SComplex"
+  };
+  if (dtype < 0 || dtype >= GPU_KN_DTYPE_COUNT) dtype = 0;
+  return mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), names[dtype]);
 }
 
 static void kernel_free(mrb_state *mrb, void *p) {
@@ -290,8 +293,6 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
   const long outputs = gpu_kn_outputs(k);
   const int multi_output = mrb_test(mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@multi_output")));
 
-  struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
-
   /* Keep all input arrays in a Ruby Array rooted on the VM stack so invoking
    * #variant cannot invalidate pointers or lose GC roots. */
   mrb_value args_ary = mrb_ary_new_from_values(mrb, argc, argv);
@@ -300,16 +301,6 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     if (!gpu_rt_buffer_check(mrb, arg)) {
       mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Kernel#call expects a GPU::NArray, got %s",
                  mrb_obj_classname(mrb, arg));
-    }
-    /* A GPU::SComplex of shape S is a float32 buffer of shape S + [2]. As a
-     * float32 array its real and imaginary parts would be separate elements,
-     * and the result would not be complex: refuse it, as GPU.fuse does. */
-    if (mrb_obj_is_kind_of(mrb, arg, scomplex)) {
-      mrb_raisef(mrb, E_TYPE_ERROR,
-        "a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, "
-        "got %s as argument %i (a block has no complex numbers; "
-        "take #real or #magnitude first)",
-        mrb_obj_classname(mrb, arg), i + 1);
     }
   }
 
@@ -362,7 +353,7 @@ static mrb_value kernel_call(mrb_state *mrb, mrb_value self) {
     mrb_value codes_ary = mrb_ary_new_capa(mrb, argc);
     for (mrb_int i = 0; i < argc; i++) {
       gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, RARRAY_PTR(args_ary)[i]);
-      mrb_ary_push(mrb, codes_ary, mrb_fixnum_value(gpu_core_buffer_dtype(buf)));
+      mrb_ary_push(mrb, codes_ary, mrb_fixnum_value(gpu_kn_buffer_dtype(buf)));
     }
     gpu_kn_call_args_reset();
     mrb_value variant = mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "variant"),
@@ -421,7 +412,6 @@ static void fuse_check_arity(mrb_state *mrb, mrb_value self, mrb_int argc) {
  * for arguments that are not arrays or numbers, and for shapes that do not
  * broadcast. */
 static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *args, mrb_int argc) {
-  struct RClass *scomplex = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "SComplex");
   gpu_kn_args_reset();
   for (mrb_int i = 0; i < argc; i++) {
     mrb_value v = args[i];
@@ -431,12 +421,12 @@ static void fuse_plan(mrb_state *mrb, mrb_value self, const mrb_value *args, mrb
       status = gpu_kn_args_add_int((int64_t)mrb_integer(v));
     } else if (mrb_float_p(v)) {
       status = gpu_kn_args_add_float((double)mrb_float(v));
-    } else if (!mrb_obj_is_kind_of(mrb, v, scomplex) && (buf = gpu_rt_buffer_check(mrb, v))) {
+    } else if ((buf = gpu_rt_buffer_check(mrb, v))) {
       status = gpu_kn_args_add_array(buf);
     } else {
       mrb_raisef(mrb, E_TYPE_ERROR,
-        "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, "
-        "got %s as argument %i",
+        "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) "
+        "and numbers, got %s as argument %i",
         mrb_obj_classname(mrb, v), i + 1);
     }
     if (status != 0) gpu_mrb_raise_last(mrb);
@@ -501,13 +491,13 @@ static mrb_value fused_signature_for(mrb_state *mrb, mrb_value self) {
     }
     const char *at = NULL;
     if (mrb_string_p(letter) && RSTRING_LEN(letter) == 1) {
-      at = memchr("fbwi", RSTRING_PTR(letter)[0], 4);
+      at = memchr("fbwic", RSTRING_PTR(letter)[0], 5);
     }
     if (!at || !mrb_array_p(shape) || RARRAY_LEN(shape) < 1 ||
         RARRAY_LEN(shape) > GPU_KN_FUSE_MAX_DIMS) {
       mrb_raisef(mrb, E_ARGUMENT_ERROR,
         "signature_for takes a number, or [dtype, shape] for an array "
-        "(\"f\", \"b\", \"w\" or \"i\", and 1 to %d extents), got %!v as argument %i",
+        "(\"f\", \"b\", \"w\", \"i\" or \"c\", and 1 to %d extents), got %!v as argument %i",
         GPU_KN_FUSE_MAX_DIMS, v, i + 1);
     }
     const mrb_int ndim = RARRAY_LEN(shape);
@@ -523,7 +513,7 @@ static mrb_value fused_signature_for(mrb_state *mrb, mrb_value self) {
       extent[d] = (int64_t)mrb_integer(e);
       count *= (uint64_t)extent[d];
     }
-    status = gpu_kn_args_add_shape((int64_t)(at - "fbwi"), (int64_t)ndim,
+    status = gpu_kn_args_add_shape((int64_t)(at - "fbwic"), (int64_t)ndim,
                                    extent[0], extent[1], extent[2], extent[3]);
     if (status != 0) gpu_mrb_raise_last(mrb);
   }

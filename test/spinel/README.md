@@ -14,6 +14,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `memory_test.rb` | 1,500 rounds of `GPU.fuse`, `map` and a reduction over temporaries, with a collection every 64 rounds; 40 kernels compiled from GLSL and dropped; 50 `GPU::Fused` made and dropped; every result checked | Yes |
 | `table_test.rb` | A program without a table: its counts, its mode, and its kernels compiled when it runs | Yes |
 | `extensions_test.rb` | 3+ inputs, multi-output `GPU.kernel` and `GPU.fuse`, `axis:` reductions, `sum(axis:)` forwarding, and `GPU::RawKernel` | Yes |
+| `complex_test.rb` | Complex arrays (`GPU::SComplex`) in `GPU.fuse` and `GPU.kernel`: Example 2 cross-power spectrum, `real`/`imag`/`conj`/`abs`/`angle`/`complex`, arithmetic, Smith's division edge cases, broadcasting, multi-output, `iterate`, real-valued reductions, and error checks | Yes |
 | `binding_test.rb` | What only the binding for Spinel has: `GPU::KNative`, `GPU::Kernel.wrap`, `#handle`, `#adopt` refusing a second kernel, copies without one, and the finalizer that gives a kernel's pipeline back | No |
 
 This directory is a spin application, because `spin test` runs the programs
