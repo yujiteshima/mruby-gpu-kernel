@@ -1,0 +1,53 @@
+== Example 2: cross-power spectrum normalization
+sig: "0:e:c"
+class: GPU::SComplex
+shape: [4]
+norm * 1000: [[600, 800], [385, -923], [0, 1000], [-471, 882]]
+== accessors and unary ops
+real: [3, 5, 0, -8]
+imag: [4, -12, 2, 15]
+conj: [[3, -4], [5, 12], [0, -2], [-8, -15]]
+conjugate: [[3, -4], [5, 12], [0, -2], [-8, -15]]
+abs: [5, 13, 2, 17]
+neg: [[-3, -4], [-5, 12], [0, -2], [8, -15]]
+angle * 1000: [0, 1571, 3142, -1571, 0]
+== complex arithmetic (complex, real, integer, scalar)
+c + c: [[2, 3], [5, -6]]
+c - c: [[0, 1], [1, -2]]
+c * c: [[-1, 3], [-2, -14]]
+c / c * 4: [[6, 2], [7, -1]]
+c * c.conj: [[5, 0], [25, 0]]
+c + r: [[3, 2], [7, -4]]
+r - c: [[1, -2], [1, 4]]
+c * u8: [[2, 4], [9, -12]]
+r / c * 4: [[4, -4], [4, 4]]
+c / 2.0 * 2: [[1, 2], [3, -4]]
+2 / c * 4: [[4, -4], [2, 2]]
+== Smith's division edge cases
+big/small div * 2: [[-1, 3], [-1, 3]]
+div by 0+0i: [["+inf", "+inf"], ["-inf", "nan"], ["nan", "nan"]]
+== broadcasting, complex(), multi-output, iterate, reductions
+broadcast sig: "2:eb:cf"
+broadcast shape: [2, 2]
+broadcast values: [1, 2, -3, 4, 5, 6, -7, 8]
+complex(re, im) class: GPU::SComplex
+complex(re, im): [[1, 3], [2, -4]]
+multi classes: [GPU::SComplex, GPU::SFloat, GPU::UInt8]
+multi conj: [[3, -4], [5, -12], [0, -7]]
+multi abs: [5, 13, 7]
+multi u8: [3, 5, 0]
+poly classes: [GPU::SFloat, GPU::SComplex]
+poly shapes: [[2, 2], [2]]
+poly cx: [[2, 4], [6, -8]]
+iterate complex: [[0, 0], [0, -1], [5, 0]]
+reduce sum abs: 37
+reduce max axis:1 abs: [5, 13]
+== complex errors
+TypeError: comparison < is not supported for complex values; compare .real, .imag or .abs
+TypeError: sin is not supported for complex values
+TypeError: cannot convert a complex value with float(); use .real, .imag or .abs
+TypeError: complex(re, im) requires real arguments, got complex
+TypeError: reduce: sum requires a real expression, got complex; use .real, .imag or .abs
+TypeError: reduce: sum requires a real expression, got complex; use .real, .imag or .abs
+IndexError: axis 1 is out of bounds for an array of 1 dimension
+GPU::ShapeError: a complex array has 1 to 3 dimensions, got 4

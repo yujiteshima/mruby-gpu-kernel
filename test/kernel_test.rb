@@ -359,7 +359,11 @@ assert_raise_with("a Ruby Array argument -> TypeError", TypeError, "Array", "arg
 end
 assert_raise("a String argument -> TypeError", TypeError) { hyp.call("x", a3) }
 assert_raise("nil -> TypeError", TypeError) { hyp.call(a3, nil) }
-assert_raise("a GPU::SComplex -> TypeError (SFloat only for now)", TypeError) do
+assert_raise("a GPU::SComplex with sqrt in GPU.fuse -> TypeError", TypeError) do
+  hyp.call(GPU::SFloat[1, 2, 3, 4], GPU::SFloat[1, 2, 3, 4].rfft)
+end
+assert_raise_with("a GPU::SComplex with mismatched shape in GPU.fuse -> GPU::ShapeError",
+                  GPU::ShapeError, "[3]", "[4]") do
   hyp.call(a3, GPU::SFloat[1, 2, 3, 4].rfft)
 end
 assert_raise("numbers only -> ArgumentError: the result would have no shape", ArgumentError) do
@@ -767,30 +771,40 @@ end
 assert_array("fuse: uint8() gives a UInt8 from floats", GPU::UInt8, [0, 3, 4, 6, 7],
              GPU.fuse { |x, gain| uint8(x * gain) }.call(f32, 1.5))
 assert_true("fuse: an integer result is one dispatch", dispatches { sum2.call(u8, u16).to_a } == ["fuse"])
-# A GPU::SComplex of shape S is a float32 buffer of shape S + [2]: as a
-# float32 array its real and imaginary parts would be separate elements.
+# A GPU::SComplex of shape S is a float32 buffer of shape S + [2]; kernels see
+# logical shape S and complex elements (vec2 in GLSL).
 spectrum = GPU::SFloat[1, 2, 3, 4].rfft
-assert_raise_with("map over a GPU::SComplex -> TypeError", TypeError, "GPU::SComplex", "argument 1") do
-  spectrum.map { |x| x * 2 }
-end
-assert_raise_with("map2 with a GPU::SComplex second -> TypeError", TypeError, "GPU::SComplex", "argument 2") do
+assert_true("map over a GPU::SComplex keeps GPU::SComplex and logical shape",
+            begin
+              r = spectrum.map { |x| x * 2 }
+              r.class == GPU::SComplex && r.shape == spectrum.shape && r.to_a == (spectrum * 2).to_a
+            end)
+assert_raise_with("map2 with SFloat of physical shape S+[2] vs SComplex of shape S -> GPU::ShapeError",
+                  GPU::ShapeError, "[4, 2]", "[4]") do
   GPU::SFloat.new(*spectrum.shape, 2).fill(1).map2(spectrum) { |x, y| x + y }
 end
-assert_raise("map2 of two GPU::SComplex -> TypeError", TypeError) { spectrum.map2(spectrum) { |x, y| x + y } }
-assert_raise("GPU.kernel called with a GPU::SComplex -> TypeError", TypeError) do
-  GPU.kernel { |x| x }.call(spectrum)
-end
+assert_true("map2 of two GPU::SComplex produces GPU::SComplex",
+            begin
+              r = spectrum.map2(spectrum) { |x, y| x + y }
+              r.class == GPU::SComplex && r.to_a == (spectrum + spectrum).to_a
+            end)
+assert_true("GPU.kernel called with a GPU::SComplex compiles complex variant",
+            begin
+              r = GPU.kernel { |x| x }.call(spectrum)
+              r.class == GPU::SComplex && r.shape == spectrum.shape && r.to_a == spectrum.to_a
+            end)
 # mruby-gpu-narray's own GPU::SComplex#sum refuses before a kernel is reached.
 assert_raise_with("sum { } over a GPU::SComplex -> NoMethodError, from mruby-gpu-narray",
                   NoMethodError, "GPU::SComplex") { spectrum.sum { |x| x } }
-assert_raise("...and a reduction kernel called with one -> TypeError", TypeError) do
+assert_raise("...and a complex-valued reduction kernel called with one -> TypeError", TypeError) do
   GPU.kernel(reduce: :sum) { |x| x }.call(spectrum)
 end
 assert_raise("dot with a GPU::SComplex -> TypeError", TypeError) { spectrum.dot(spectrum) }
 assert_true("the parts of a GPU::SComplex are GPU::SFloat, and those a block takes",
             spectrum.magnitude.map { |x| x * 2 }.class == GPU::SFloat &&
             spectrum.real.map { |x| x * 2 }.to_a == spectrum.real.to_a.map { |v| v * 2 })
-assert_raise("fuse: a GPU::SComplex is still refused -> TypeError", TypeError) do
+assert_raise_with("fuse: mismatched SFloat and SComplex shapes -> GPU::ShapeError",
+                  GPU::ShapeError, "[5]", "[4]") do
   sum2.call(f32, GPU::SFloat[1, 2, 3, 4].rfft)
 end
 
@@ -1709,9 +1723,12 @@ end
 assert_raise_with("another block's expr inside output array -> ArgumentError", ArgumentError, "another block") do
   GPU.kernel { |x, y| [x + y, diff.expr] }
 end
-assert_raise("SComplex as 3rd input -> TypeError", TypeError) do
-  k3.call(GPU::SFloat[1, 2, 3, 4], GPU::SFloat[1, 2, 3, 4], spectrum)
-end
+assert_true("SComplex as 3rd input in 3-input GPU.kernel promotes to GPU::SComplex",
+            begin
+              r = k3.call(GPU::SFloat[1, 2, 3, 4], GPU::SFloat[1, 2, 3, 4], spectrum)
+              r.class == GPU::SComplex && r.shape == [4] &&
+                r.to_a == (GPU::SFloat[1, 2, 3, 4] * GPU::SFloat[1, 2, 3, 4] + spectrum).to_a
+            end)
 assert_raise("arity: 0 -> ArgumentError", ArgumentError) do
   GPU.kernel(arity: 0) { 1 }
 end
@@ -1998,6 +2015,387 @@ gc_axis_out = nil
 end).call
 GC.start if Object.const_defined?(:GC)
 assert_ary("axis reduction collected while dispatch is pending", [15.0, 33.0], gc_axis_out.to_a)
+
+# ---- complex arrays (GPU::SComplex) in GPU.fuse and GPU.kernel (#36) ----
+def assert_complex_ary(label, expected, actual, eps = 1e-4)
+  return ng(label, "expected GPU::SComplex, got #{actual.class}") unless actual.is_a?(GPU::SComplex)
+  got = actual.to_a.flatten
+  exp = expected.flatten
+  return ng(label, "size #{exp.size} != #{got.size}") if exp.size != got.size
+  exp.each_index do |i|
+    if (exp[i] - got[i]).abs > eps
+      return ng(label, "index #{i}: expected #{exp[i]}, got #{got[i]}")
+    end
+  end
+  ok(label)
+end
+
+def float_signbit(f)
+  [f].pack("e").unpack1("V") >> 31
+end
+
+def test_complex_arrays
+# Example 2: phase-only correlation cross-power spectrum in a single dispatch
+poc_img1 = Array.new(16) { Array.new(16, 0.0) }
+(4...8).each { |r| (5...9).each { |c| poc_img1[r][c] = 1.0 } }
+poc_img2 = Array.new(16) { |r| Array.new(16) { |c| poc_img1[(r - 3) % 16][(c - 5) % 16] } }
+poc_fa = GPU::SFloat.cast(poc_img1).fft2
+poc_fb = GPU::SFloat.cast(poc_img2).fft2
+poc_cross = poc_fa * poc_fb.conj
+poc_ref = poc_cross / (poc_cross.abs + 1e-12)
+
+f_cross_norm = GPU.fuse { |c| c / (c.abs + 1e-12) }
+assert_true("Example 2 fuse signature is 0:e:c",
+            f_cross_norm.signature(poc_cross) == "0:e:c", f_cross_norm.signature(poc_cross))
+assert_true("Example 2 fuse GLSL uses vec2 and complex helpers",
+            f_cross_norm.glsl(poc_cross).include?("vec2 in0[];") &&
+            f_cross_norm.glsl(poc_cross).include?("complex_abs") &&
+            f_cross_norm.glsl(poc_cross).include?("complex_div_real"))
+poc_fused1 = nil
+assert_true("Example 2 cross / (cross.abs + 1e-12) runs in 1 dispatch",
+            dispatches { poc_fused1 = f_cross_norm.call(poc_cross); poc_fused1.to_a } == ["fuse"])
+assert_complex_ary("Example 2 fused cross / (cross.abs + 1e-12) matches mruby-gpu-narray",
+                   poc_ref.to_a, poc_fused1, 1e-6)
+
+# Full fused cross-power spectrum: c = fa * fb.conj; c / (c.abs + 1e-12)
+f_poc_full = GPU.fuse { |x, y| c = x * y.conj; c / (c.abs + 1e-12) }
+poc_fused2 = nil
+assert_true("Example 2 fused fa * fb.conj / (abs + 1e-12) runs in 1 dispatch",
+            dispatches { poc_fused2 = f_poc_full.call(poc_fa, poc_fb); poc_fused2.to_a } == ["fuse"])
+assert_complex_ary("Example 2 full fused cross-power spectrum matches mruby-gpu-narray",
+                   poc_ref.to_a, poc_fused2, 1e-6)
+poc_corr = poc_fused2.ifft2.real.to_a
+poc_best_val = -1.0e30
+poc_peak = [0, 0]
+poc_corr.each_with_index do |row_a, r|
+  row_a.each_with_index do |val, c|
+    if val > poc_best_val
+      poc_best_val = val
+      poc_peak = [r, c]
+    end
+  end
+end
+assert_true("Example 2 phase-only correlation finds shift (13, 11) for (+3, +5) roll",
+            poc_peak == [13, 11], poc_peak.inspect)
+
+# Basic complex accessors & unary ops: real, imag, conj, conjugate, abs, angle, -z
+cz = GPU::SComplex.cast([[1, 2], [3, -4], [-5, 12], [0, -2]])
+cw = GPU::SComplex.cast([[1, 1], [2, -2], [0, 2], [4, 0]])
+cr = GPU::SFloat[2, 4, -2, 0.5]
+cu8 = GPU::UInt8[2, 4, 3, 5]
+ci32 = GPU::Int32[-2, 3, 4, -5]
+
+assert_array("fuse c.real -> SFloat", GPU::SFloat, [1.0, 3.0, -5.0, 0.0],
+             GPU.fuse { |c| c.real }.call(cz))
+assert_array("fuse real(c) -> SFloat", GPU::SFloat, [1.0, 3.0, -5.0, 0.0],
+             GPU.fuse { |c| real(c) }.call(cz))
+assert_array("fuse c.imag -> SFloat", GPU::SFloat, [2.0, -4.0, 12.0, -2.0],
+             GPU.fuse { |c| c.imag }.call(cz))
+assert_array("fuse imag(c) -> SFloat", GPU::SFloat, [2.0, -4.0, 12.0, -2.0],
+             GPU.fuse { |c| imag(c) }.call(cz))
+assert_complex_ary("fuse c.conj", [[1.0, -2.0], [3.0, 4.0], [-5.0, -12.0], [0.0, 2.0]],
+                   GPU.fuse { |c| c.conj }.call(cz))
+assert_complex_ary("fuse c.conjugate", [[1.0, -2.0], [3.0, 4.0], [-5.0, -12.0], [0.0, 2.0]],
+                   GPU.fuse { |c| c.conjugate }.call(cz))
+assert_complex_ary("fuse conj(c) and conjugate(c)",
+                   GPU.fuse { |c| conj(c) }.call(cz).to_a,
+                   GPU.fuse { |c| conjugate(c) }.call(cz))
+c_abs_m = GPU.fuse { |c| c.abs }.call(cz)
+c_abs_f = GPU.fuse { |c| abs(c) }.call(cz)
+assert_true("fuse c.abs and abs(c) return GPU::SFloat of logical shape",
+            c_abs_m.class == GPU::SFloat && c_abs_m.shape == [4] &&
+            c_abs_f.class == GPU::SFloat && c_abs_f.shape == [4])
+assert_ary("fuse c.abs -> SFloat values",
+           [Math.sqrt(5.0), 5.0, 13.0, 2.0], c_abs_m.to_a, 1e-5)
+assert_ary("fuse abs(c) -> SFloat values (same as c.abs)",
+           [Math.sqrt(5.0), 5.0, 13.0, 2.0], c_abs_f.to_a, 1e-5)
+assert_array("fuse c.real * c.real + c.imag * c.imag -> SFloat", GPU::SFloat,
+             [5.0, 25.0, 169.0, 4.0],
+             GPU.fuse { |c| c.real * c.real + c.imag * c.imag }.call(cz))
+assert_complex_ary("fuse -c", [[-1.0, -2.0], [-3.0, 4.0], [5.0, -12.0], [0.0, 2.0]],
+                   GPU.fuse { |c| -c }.call(cz))
+c_ang = GPU::SComplex.cast([[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [0, 0]])
+assert_ary("fuse c.angle matches atan2(im, re)",
+           [0.0, Math::PI / 2, Math::PI, -Math::PI / 2, Math::PI / 4, 0.0],
+           GPU.fuse { |c| c.angle }.call(c_ang).to_a, 1e-5)
+assert_ary("fuse angle(c) matches c.angle",
+           GPU.fuse { |c| c.angle }.call(c_ang).to_a,
+           GPU.fuse { |c| angle(c) }.call(c_ang).to_a, 1e-6)
+
+# Complex binary +, -, *, / across all operand combinations
+assert_complex_ary("fuse complex + complex", (cz + cw).to_a, GPU.fuse { |a, b| a + b }.call(cz, cw))
+assert_complex_ary("fuse complex - complex", (cz - cw).to_a, GPU.fuse { |a, b| a - b }.call(cz, cw))
+assert_complex_ary("fuse complex * complex", (cz * cw).to_a, GPU.fuse { |a, b| a * b }.call(cz, cw))
+assert_complex_ary("fuse complex / complex", (cz / cw).to_a, GPU.fuse { |a, b| a / b }.call(cz, cw))
+
+assert_complex_ary("fuse complex + real array", (cz + cr).to_a, GPU.fuse { |a, b| a + b }.call(cz, cr))
+assert_complex_ary("fuse real array + complex", (cr + cz).to_a, GPU.fuse { |a, b| a + b }.call(cr, cz))
+assert_complex_ary("fuse complex - real array", (cz - cr).to_a, GPU.fuse { |a, b| a - b }.call(cz, cr))
+assert_complex_ary("fuse real array - complex", (cr - cz).to_a, GPU.fuse { |a, b| a - b }.call(cr, cz))
+assert_complex_ary("fuse complex * real array", (cz * cr).to_a, GPU.fuse { |a, b| a * b }.call(cz, cr))
+assert_complex_ary("fuse real array * complex", (cr * cz).to_a, GPU.fuse { |a, b| a * b }.call(cr, cz))
+assert_complex_ary("fuse complex / real array", (cz / cr).to_a, GPU.fuse { |a, b| a / b }.call(cz, cr))
+assert_complex_ary("fuse real array / complex", (cr / cw).to_a, GPU.fuse { |a, b| a / b }.call(cr, cw))
+
+# Mixed integer real array + complex array
+assert_complex_ary("fuse complex + UInt8", (cz + cu8).to_a, GPU.fuse { |a, b| a + b }.call(cz, cu8))
+assert_complex_ary("fuse UInt8 * complex", (cu8 * cz).to_a, GPU.fuse { |a, b| a * b }.call(cu8, cz))
+assert_complex_ary("fuse Int32 - complex", (ci32 - cz).to_a, GPU.fuse { |a, b| a - b }.call(ci32, cz))
+assert_complex_ary("fuse UInt8 / complex", (cu8 / cw).to_a, GPU.fuse { |a, b| a / b }.call(cu8, cw))
+assert_complex_ary("fuse complex / Int32", (cz / ci32).to_a, GPU.fuse { |a, b| a / b }.call(cz, ci32))
+
+# Complex with Float and Integer scalars (both inline constants and GPU.fuse push-constant args)
+assert_complex_ary("fuse complex + Float scalar", (cz + 1.5).to_a, GPU.fuse { |c, s| c + s }.call(cz, 1.5))
+assert_complex_ary("fuse Float scalar + complex", (cz + 1.5).to_a, GPU.fuse { |s, c| s + c }.call(1.5, cz))
+assert_complex_ary("fuse complex - Integer scalar", (cz - 2).to_a, GPU.fuse { |c, s| c - s }.call(cz, 2))
+assert_complex_ary("fuse Integer scalar - complex",
+                   (GPU::SFloat.new(4).fill(2.0) - cz).to_a, GPU.fuse { |s, c| s - c }.call(2, cz))
+assert_complex_ary("fuse complex * Float scalar", (cz * 2.5).to_a, GPU.fuse { |c, s| c * s }.call(cz, 2.5))
+assert_complex_ary("fuse Float scalar * complex", (cz * 2.5).to_a, GPU.fuse { |s, c| s * c }.call(2.5, cz))
+assert_complex_ary("fuse complex / Float scalar", (cz / 2.0).to_a, GPU.fuse { |c, s| c / s }.call(cz, 2.0))
+assert_complex_ary("fuse Float scalar / complex",
+                   (GPU::SFloat.new(4).fill(2.0) / cw).to_a, GPU.fuse { |s, c| s / c }.call(2.0, cw))
+assert_complex_ary("fuse Integer scalar / complex",
+                   (GPU::SFloat.new(4).fill(2.0) / cw).to_a, GPU.fuse { |s, c| s / c }.call(2, cw))
+
+# No FMA contraction: z * z.conj has exact 0.0 imaginary part
+zz_conj = GPU.fuse { |c| c * c.conj }.call(GPU::SComplex.cast([[1.3, -2.7], [3.14159, 2.71828]])).to_a
+assert_true("z * z.conj has exact 0.0 imaginary part (no FMA contraction)",
+            zz_conj[0][1] == 0.0 && zz_conj[1][1] == 0.0, zz_conj.inspect)
+
+# Signed zero semantics matching complex.comp / NumPy
+cz_nz = GPU::SComplex.cast([[1.0, -0.0], [1.0, 0.0]])
+assert_true("z + real turns -0.0 imag into +0.0",
+            GPU.fuse { |c, s| c + s }.call(cz_nz, 1.0).to_a.map { |p| float_signbit(p[1]) } == [0, 0])
+assert_true("z - real preserves -0.0 imag",
+            GPU.fuse { |c, s| c - s }.call(cz_nz, 1.0).to_a.map { |p| float_signbit(p[1]) } == [1, 0])
+assert_true("real - z produces +0.0 imag for both +0.0 and -0.0",
+            GPU.fuse { |s, c| s - c }.call(1.0, cz_nz).to_a.map { |p| float_signbit(p[1]) } == [0, 0])
+
+# Smith's division & hypot with large/small magnitudes (1e20, 1e-20, 3e30, 3e-30) and 0+0i divisor
+cz_ext = GPU::SComplex.cast([[1e20, 2e20], [1e-20, 2e-20], [3e30, 4e30], [3e-30, -4e-30]])
+cw_ext = GPU::SComplex.cast([[1e20, -1e20], [1e-20, -1e-20], [3e30, 4e30], [3e-30, -4e-30]])
+q_ext = GPU.fuse { |a, b| a / b }.call(cz_ext, cw_ext).to_a
+assert_true("Smith's division avoids overflow/underflow at 1e20 and 1e-20",
+            (q_ext[0][0] - (-0.5)).abs < 1e-5 && (q_ext[0][1] - 1.5).abs < 1e-5 &&
+            (q_ext[1][0] - (-0.5)).abs < 1e-5 && (q_ext[1][1] - 1.5).abs < 1e-5 &&
+            (q_ext[2][0] - 1.0).abs < 1e-5 && q_ext[2][1].abs < 1e-5 &&
+            (q_ext[3][0] - 1.0).abs < 1e-5 && q_ext[3][1].abs < 1e-5, q_ext.inspect)
+rdiv_ext = GPU.fuse { |s, b| s / b }.call(1.0, cw_ext).to_a
+assert_true("real / complex Smith's division at 1e20 and 1e-20",
+            (rdiv_ext[0][0] / 5e-21 - 1.0).abs < 1e-5 && (rdiv_ext[0][1] / 5e-21 - 1.0).abs < 1e-5 &&
+            (rdiv_ext[1][0] / 5e19 - 1.0).abs < 1e-5 && (rdiv_ext[1][1] / 5e19 - 1.0).abs < 1e-5,
+            rdiv_ext.inspect)
+abs_ext = GPU.fuse { |c| c.abs }.call(cz_ext).to_a
+assert_true("complex_abs avoids overflow/underflow at 3e30 and 3e-30",
+            (abs_ext[2] / 5e30 - 1.0).abs < 1e-5 && (abs_ext[3] / 5e-30 - 1.0).abs < 1e-5,
+            abs_ext.inspect)
+
+cz_zero_num = GPU::SComplex.cast([[1.0, 2.0], [-1.0, 0.0], [0.0, 0.0]])
+cz_zero_den = GPU::SComplex.cast([[0.0, 0.0], [0.0, -0.0], [-0.0, -0.0]])
+q_zero = GPU.fuse { |a, b| a / b }.call(cz_zero_num, cz_zero_den).to_a
+assert_true("complex / (0+0i) matches NumPy (inf/nan per part, ignoring zero signs)",
+            q_zero[0].map(&:to_s) == ["Infinity", "Infinity"] &&
+            q_zero[1].map(&:to_s) == ["-Infinity", "NaN"] &&
+            q_zero[2].map(&:to_s) == ["NaN", "NaN"], q_zero.inspect)
+q_zero_r = GPU.fuse { |a, s| a / s }.call(cz_zero_num, -0.0).to_a
+assert_true("complex / -0.0 matches NumPy",
+            q_zero_r[0].map(&:to_s) == ["Infinity", "Infinity"] &&
+            q_zero_r[1].map(&:to_s) == ["-Infinity", "NaN"] &&
+            q_zero_r[2].map(&:to_s) == ["NaN", "NaN"], q_zero_r.inspect)
+inf_f = 1.0 / 0.0
+nan_f = 0.0 / 0.0
+assert_true("complex_abs(Inf, NaN) -> Inf, complex_abs(1, NaN) -> NaN",
+            GPU.fuse { |c| c.abs }.call(GPU::SComplex.cast([[inf_f, nan_f], [nan_f, -inf_f], [1.0, nan_f]])).to_a.map(&:to_s) ==
+            ["Infinity", "Infinity", "NaN"])
+
+# Constructing complex values inside traced blocks: complex(re, im), complex(re), GPU.complex(re, im)
+c_built = GPU.fuse { |r, i| complex(r, i) }.call(GPU::SFloat[1, 2, 3], GPU::SFloat[4, -5, 6])
+assert_complex_ary("real-to-complex via complex(re, im)", [[1.0, 4.0], [2.0, -5.0], [3.0, 6.0]], c_built)
+assert_complex_ary("real-to-complex via GPU.complex(re, im)", [[1.0, 4.0], [2.0, -5.0], [3.0, 6.0]],
+                   GPU.fuse { |r, i| GPU.complex(r, i) }.call(GPU::SFloat[1, 2, 3], GPU::SFloat[4, -5, 6]))
+assert_complex_ary("1-arg complex(re) promotes real to (re, 0)", [[1.0, 0.0], [2.0, 0.0]],
+                   GPU::SFloat[1, 2].map { |x| complex(x) })
+assert_complex_ary("1-arg complex(z) is idempotent on complex", cz.to_a, cz.map { |c| complex(c) })
+assert_complex_ary("complex literal in block: complex(1, 2) / z",
+                   (GPU::SComplex.cast([[1, 2]] * 4) / cw).to_a,
+                   GPU.fuse { |c| complex(1.0, 2.0) / c }.call(cw))
+
+# Multi-output mixing complex, real, and packed integer
+c_mo_in = GPU::SComplex.cast([[3, 4], [5, 12], [8, 15], [0, 7], [6, 8]])
+mo_re, mo_im = GPU.fuse { |c| [c.real, c.imag] }.call(c_mo_in)
+assert_array("multi-output [c.real, c.imag] [0]", GPU::SFloat, [3.0, 5.0, 8.0, 0.0, 6.0], mo_re)
+assert_array("multi-output [c.real, c.imag] [1]", GPU::SFloat, [4.0, 12.0, 15.0, 7.0, 8.0], mo_im)
+mo_conj, mo_abs, mo_u8 = GPU.kernel { |c| [c.conj, c.abs, uint8(c.real)] }.call(c_mo_in)
+assert_complex_ary("multi-output [c.conj, c.abs, uint8(c.real)] [0]",
+                   [[3.0, -4.0], [5.0, -12.0], [8.0, -15.0], [0.0, -7.0], [6.0, -8.0]], mo_conj)
+assert_array("multi-output [c.conj, c.abs, uint8(c.real)] [1]", GPU::SFloat,
+             [5.0, 13.0, 17.0, 7.0, 10.0], mo_abs)
+assert_array("multi-output [c.conj, c.abs, uint8(c.real)] [2]", GPU::UInt8,
+             [3, 5, 8, 0, 6], mo_u8)
+
+# 1D, 2D, 3D complex arrays, broadcasting, and empty complex arrays
+c2d = GPU::SComplex.cast([[[1, 2], [3, -4], [5, 6]], [[7, -8], [9, 10], [11, -12]]])
+assert_true("2D complex map preserves [2, 3] shape",
+            c2d.map { |c| c.conj }.shape == [2, 3] &&
+            c2d.map { |c| c.conj }.to_a == c2d.conj.to_a)
+assert_true("2D complex broadcast with 1D real mask [2, 3] * [3]",
+            begin
+              m = GPU::SFloat[1, 0, -1]
+              f_mask = GPU.fuse { |c, mask| c * mask }
+              r = f_mask.call(c2d, m)
+              f_mask.signature(c2d, m) == "2:eb:cf" && r.class == GPU::SComplex &&
+                r.shape == [2, 3] && r.to_a == (c2d * m).to_a
+            end)
+c3d_a = GPU::SComplex.cast([[[[1, 0], [0, 1], [1, 1]]], [[[2, 0], [0, 2], [2, -2]]]])
+c3d_b = GPU::SComplex.cast([[[1, 0]], [[0, 1]], [[-1, 0]], [[1, -1]]])
+r3d = GPU.fuse { |x, y| x * y }.call(c3d_a, c3d_b)
+assert_true("3D complex broadcast [2, 1, 3] * [4, 1] -> [2, 4, 3]",
+            r3d.class == GPU::SComplex && r3d.shape == [2, 4, 3] && r3d.to_a == (c3d_a * c3d_b).to_a)
+r4d_real = GPU::SFloat.new(2, 1, 2, 2).fill(10.0)
+c1d_2 = GPU::SComplex.cast([[3, 4], [5, 12]])
+r4d_out = GPU.fuse { |r, c| r + c.abs }.call(r4d_real, c1d_2)
+assert_true("4D real + 1D complex with real output -> 4D SFloat",
+            r4d_out.class == GPU::SFloat && r4d_out.shape == [2, 1, 2, 2] &&
+            r4d_out.to_a == [[[[15.0, 23.0], [15.0, 23.0]]], [[[15.0, 23.0], [15.0, 23.0]]]])
+c_empty = GPU::SComplex.frombuffer("")
+assert_true("empty complex array in map and fuse",
+            c_empty.map { |c| c.conj }.class == GPU::SComplex &&
+            c_empty.map { |c| c.conj }.shape == [0] &&
+            c_empty.map { |c| c.abs }.class == GPU::SFloat &&
+            c_empty.map { |c| c.abs }.shape == [0] &&
+            GPU.fuse { |c, s| c * s }.call(c_empty, 2.0).shape == [0])
+
+# Reusable GPU.kernel: dtypes: GPU::SComplex, dynamic #variant, cache isolation vs SFloat(S + [2])
+k_c_explicit = GPU.kernel(dtypes: GPU::SComplex) { |c| c / (c.abs + 1e-12) }
+assert_true("GPU.kernel(dtypes: GPU::SComplex) metadata",
+            k_c_explicit.dtypes == [4] && k_c_explicit.out_dtypes == [4])
+assert_complex_ary("GPU.kernel(dtypes: GPU::SComplex) result",
+                   (cz / (cz.abs + 1e-12)).to_a, k_c_explicit.call(cz), 1e-5)
+
+k_poly = GPU.kernel { |x| x * 2 }
+sf_4x2 = GPU::SFloat.new(4, 2).seq
+r_sf = k_poly.call(sf_4x2)
+r_cx = k_poly.call(cz)
+assert_true("GPU.kernel distinguishes SFloat[4, 2] from SComplex[4]",
+            r_sf.class == GPU::SFloat && r_sf.shape == [4, 2] &&
+            r_cx.class == GPU::SComplex && r_cx.shape == [4] &&
+            r_cx.to_a == (cz * 2).to_a &&
+            k_poly.variant(4).equal?(k_poly.variant(4)) &&
+            k_poly.variant(4).dtypes == [4] && k_poly.variant(4).out_dtypes == [4])
+f_poly = GPU.fuse { |x| x * 2 }
+assert_true("GPU.fuse distinguishes SFloat[4, 2] (0:e) from SComplex[4] (0:e:c)",
+            f_poly.signature(sf_4x2) == "0:e" && f_poly.signature(cz) == "0:e:c" &&
+            f_poly.call(sf_4x2).class == GPU::SFloat && f_poly.call(sf_4x2).shape == [4, 2] &&
+            f_poly.call(cz).class == GPU::SComplex && f_poly.call(cz).shape == [4])
+
+# Control flow (where, ==, !=, iterate) and logical coordinates (row, col, index) on complex
+cz_w = GPU::SComplex.cast([[0, 0], [3, 4], [-5, 12]])
+assert_complex_ary("where(z == 0, 0, z / z.abs)",
+                   [[0.0, 0.0], [0.6, 0.8], [-5.0 / 13.0, 12.0 / 13.0]],
+                   GPU.fuse { |c| where(c == 0, 0, c / c.abs) }.call(cz_w))
+assert_complex_ary("where(z != 0, z, complex(1, 0))",
+                   [[1.0, 0.0], [3.0, 4.0], [-5.0, 12.0]],
+                   GPU.fuse { |c| where(c != 0, c, complex(1, 0)) }.call(cz_w))
+assert_array("row and col on 2D [2, 3] complex array use logical shape [2, 3]", GPU::SFloat,
+             [[0.0, 1.0, 2.0], [10.0, 11.0, 12.0]],
+             GPU.kernel(dtypes: GPU::SComplex) { |c| c.real * 0 + row * 10 + col }.call(c2d))
+assert_complex_ary("complex iterate loop (z = z*z + c, 3 rounds)",
+                   [[0.0, 0.0], [0.0, -1.0], [5.0, 0.0]],
+                   GPU.kernel(dtypes: GPU::SComplex) { |c|
+                     iterate(complex(0, 0), 3) { |acc, i| acc * acc + c }
+                   }.call(GPU::SComplex.cast([[0, 0], [0, 1], [1, 0]])))
+
+# Real-valued reductions over complex inputs
+c_red2d = GPU::SComplex.cast([[[3, 4], [0, 2]], [[5, 12], [0, 0]]])
+assert_near("GPU.kernel(reduce: :sum) { |c| c.abs }", 20.0,
+            GPU.kernel(reduce: :sum) { |c| c.abs }.call(c_red2d))
+assert_ary("GPU.kernel(reduce: :max, axis: 1) { |c| c.abs }", [5.0, 13.0],
+           GPU.kernel(reduce: :max, axis: 1) { |c| c.abs }.call(c_red2d).to_a)
+assert_ary("GPU.kernel(reduce: :sum, axis: 0) { |c| power }", [194.0, 4.0],
+           GPU.kernel(reduce: :sum, axis: 0) { |c| c.real * c.real + c.imag * c.imag }.call(c_red2d).to_a)
+assert_near("GPU.kernel(reduce: :sum, axis: 0) on 1D SComplex returns Float", 52.0,
+            GPU.kernel(reduce: :sum, axis: 0) { |c| c.abs }.call(c_mo_in))
+
+# GC / cleanup while complex dispatch is pending
+GPU.sync
+gc_cx_out = nil
+(lambda do
+  tmp_cf = GPU.fuse { |c| c / (c.abs + 1e-12) }
+  tmp_cz = GPU::SComplex.cast([[3, 4], [5, 12], [8, 15], [7, 24]])
+  gc_cx_out = tmp_cf.call(tmp_cz)
+end).call
+GC.start if Object.const_defined?(:GC)
+assert_complex_ary("complex fused kernel & input collected while dispatch pending",
+                   [[0.6, 0.8], [5.0 / 13.0, 12.0 / 13.0], [8.0 / 17.0, 15.0 / 17.0], [7.0 / 25.0, 24.0 / 25.0]],
+                   gc_cx_out, 1e-5)
+
+# Complex error cases
+assert_raise("complex < 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| where(c < 1, c, 0) }.call(cz)
+end
+assert_raise("complex > 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| where(c > 1, c, 0) }.call(cz)
+end
+assert_raise("complex <= 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| where(c <= 1, c, 0) }.call(cz)
+end
+assert_raise("complex >= 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| where(c >= 1, c, 0) }.call(cz)
+end
+assert_raise("complex & 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| c & 1 }.call(cz)
+end
+assert_raise("complex | 1 -> TypeError", TypeError) do
+  GPU.fuse { |c| c | 1 }.call(cz)
+end
+assert_raise("!complex -> TypeError", TypeError) do
+  GPU.fuse { |c| !c }.call(cz)
+end
+assert_raise("sin(complex) -> TypeError", TypeError) do
+  GPU.fuse { |c| sin(c) }.call(cz)
+end
+assert_raise("sqrt(complex) -> TypeError", TypeError) do
+  GPU.fuse { |c| sqrt(c) }.call(cz)
+end
+assert_raise("min(complex, 1) -> TypeError", TypeError) do
+  GPU.fuse { |c| min(c, 1) }.call(cz)
+end
+assert_raise("float(complex) -> TypeError", TypeError) do
+  GPU.fuse { |c| float(c) }.call(cz)
+end
+assert_raise("uint8(complex) -> TypeError", TypeError) do
+  GPU.fuse { |c| uint8(c) }.call(cz)
+end
+assert_raise("int32(complex) -> TypeError", TypeError) do
+  GPU.fuse { |c| int32(c) }.call(cz)
+end
+assert_raise("complex(c, 1.0) with complex arg -> TypeError", TypeError) do
+  GPU.fuse { |c| complex(c, 1.0) }.call(cz)
+end
+assert_raise("reduce: :sum returning complex -> TypeError", TypeError) do
+  GPU.kernel(reduce: :sum) { |c| c * 2 }.call(cz)
+end
+assert_raise("reduce: :sum axis: 0 returning complex -> TypeError", TypeError) do
+  GPU.kernel(reduce: :sum, axis: 0) { |c| c * 2 }.call(c_red2d)
+end
+assert_raise("axis: 1 on 1D SComplex -> IndexError", IndexError) do
+  GPU.kernel(reduce: :sum, axis: 1) { |c| c.abs }.call(cz)
+end
+assert_raise_with("4D complex output in GPU.fuse -> GPU::ShapeError", GPU::ShapeError, "1 to 3 dimensions") do
+  GPU.fuse { |r, c| r + c }.call(r4d_real, c1d_2)
+end
+assert_raise_with("4D complex output in map -> GPU::ShapeError", GPU::ShapeError, "1 to 3 dimensions") do
+  r4d_real.map { |x| complex(x, 0) }
+end
+assert_raise("signature_for 4D complex -> ArgumentError", ArgumentError) do
+  GPU.fuse { |c| c }.signature_for(["c", [1, 2, 3, 4]])
+end
+assert_true("signature_for 2D complex + 1D real -> 2:eb:cf",
+            GPU.fuse { |c, m| c * m }.signature_for(["c", [2, 3]], ["f", [3]]) == "2:eb:cf")
+end
+
+test_complex_arrays
 
 # ---- summary ----
 puts

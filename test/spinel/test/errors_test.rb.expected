@@ -26,11 +26,11 @@ ArgumentError: this kernel takes 1 array(s) (its block has that many parameters)
 TypeError: GPU::Kernel#call expects a GPU::NArray, got Integer
 TypeError: GPU::Kernel#call expects a GPU::NArray, got NilClass
 TypeError: GPU::Kernel#call expects a GPU::NArray, got String
-TypeError: a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, got GPU::SComplex as argument 1 (a block has no complex numbers; take #real or #magnitude first)
+TypeError: this kernel was compiled from GLSL for float32 arrays, and has no block to compile for other dtypes
 TypeError: GPU::Kernel#call expects a GPU::NArray, got GPU::SFloat
 GPU::ShapeError: shape mismatch: [2] vs [3] (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)
 GPU::ShapeError: shape mismatch: [2] vs [2, 1] (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)
-TypeError: a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, got GPU::SComplex as argument 2 (a block has no complex numbers; take #real or #magnitude first)
+GPU::ShapeError: shape mismatch: [2, 2] vs [2] (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)
 TypeError: GPU::Kernel#call expects a GPU::NArray, got Float
 TypeError: this kernel was compiled from GLSL for float32 arrays, and has no block to compile for other dtypes
 TypeError: this kernel was compiled for GPU.fuse; call the object GPU.fuse returned
@@ -61,7 +61,11 @@ nothing raised
 == GPU.kernel and the tracer
 ArgumentError: unknown reduction :avg; use :sum, :min or :max
 nothing raised
-TypeError: dtypes: takes GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32, got GPU::SComplex
+TypeError: dtypes: takes GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32 or GPU::SComplex, got String
+TypeError: comparison < is not supported for complex values; compare .real, .imag or .abs
+TypeError: cannot convert a complex value with float(); use .real, .imag or .abs
+TypeError: sin is not supported for complex values
+TypeError: reduce: sum requires a real expression, got complex; use .real, .imag or .abs
 TypeError: a kernel body needs a number but got a condition; use where(cond, a, b) to turn a condition into a number
 TypeError: iterate needs an Integer count known when the block is traced, got Float
 ArgumentError: iterate count must be >= 0, got -1
@@ -71,31 +75,33 @@ TypeError: a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new
 TypeError: a GPU::Fused comes from GPU.fuse, not from GPU::Fused.new
 ArgumentError: this fused expression takes 2 argument(s) (its block has that many parameters), got 1
 ArgumentError: this fused expression takes 2 argument(s) (its block has that many parameters), got 3
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got String as argument 2
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got NilClass as argument 2
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got GPU::SComplex as argument 2
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got Integer as argument 2
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got GPU::SFloat as argument 2
+TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) and numbers, got String as argument 2
+TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) and numbers, got NilClass as argument 2
+GPU::ShapeError: a complex array has 1 to 3 dimensions, got 4
+TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) and numbers, got Integer as argument 2
+TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) and numbers, got GPU::SFloat as argument 2
 GPU::ShapeError: GPU.fuse: shapes [2] and [3] do not broadcast: in each dimension, counted from the innermost, the extents must be equal or 1
 GPU::ShapeError: GPU.fuse: shapes [2, 3] and [3, 2] do not broadcast: in each dimension, counted from the innermost, the extents must be equal or 1
 ArgumentError: GPU.fuse needs at least one array among its arguments: the result has the arrays' shape, and numbers alone have none
-TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, got NilClass as argument 2
+TypeError: GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) and numbers, got NilClass as argument 2
 ArgumentError: GPU.fuse takes at most 16 arguments, got a block with 17
 == GPU::Fused#signature_for
 ArgumentError: this fused expression takes 2 argument(s) (its block has that many parameters), got 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["q", [2]] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["ff", [2]] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["f", []] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["f", [1, 2, 3, 4, 5]] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["f", 2] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got ["f"] as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got "f" as argument 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got nil as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["q", [2]] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["ff", [2]] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["f", []] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["f", [1, 2, 3, 4, 5]] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["f", 2] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got ["f"] as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got "f" as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got nil as argument 1
 ArgumentError: signature_for: argument 1 is not the shape of an array: [-1]
 ArgumentError: signature_for: argument 1 is not the shape of an array: [2, 2.0]
 ArgumentError: signature_for: argument 1 is not the shape of an array: [4294967296]
 ArgumentError: signature_for: argument 1 is not the shape of an array: [65536, 65536]
+ArgumentError: gpu_kn_args_add_shape: dtype 4 and 4 dimensions describe no array
 GPU::ShapeError: GPU.fuse: shapes [2, 3] and [4, 3] do not broadcast: in each dimension, counted from the innermost, the extents must be equal or 1
-ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w" or "i", and 1 to 4 extents), got 18446744073709551616 as argument 1
+ArgumentError: signature_for takes a number, or [dtype, shape] for an array ("f", "b", "w", "i" or "c", and 1 to 4 extents), got 18446744073709551616 as argument 1
 0:es
 2:bb:bw
+2:eb:cf

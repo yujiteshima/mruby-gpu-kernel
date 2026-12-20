@@ -19,7 +19,7 @@ parser = OptionParser.new do |o|
   o.on("--report FILE", "where the report is written (default: standard error)") { |v| options[:report] = v }
   o.on("--glslang PATH", "the GLSL compiler (default: GLSLANG, or glslangValidator)") { |v| options[:glslang] = v }
   o.on("--dtypes LIST", "the dtypes of an array the source does not tell the dtype of,",
-       "as letters: f, b, w, i for float32, uint8, uint16, int32 (default: f)") do |v|
+       "as letters: f, b, w, i, c for float32, uint8, uint16, int32, complex64 (default: f)") do |v|
     options[:dtypes] = v.split(",").map(&:strip)
   end
   o.on("--max-rank N", Integer, "the dimensions of an array the source does not tell the shape of",
@@ -32,7 +32,7 @@ begin
   programs = parser.parse(ARGV)
   abort parser.help if programs.empty? || options[:mruby].nil?
   bad = options[:dtypes].reject { |d| d.size == 1 && GPUKernelAOT::LETTERS.include?(d) }
-  abort "gpu-kernel-aot: --dtypes takes f, b, w and i, got #{bad.join(', ')}" unless bad.empty? && !options[:dtypes].empty?
+  abort "gpu-kernel-aot: --dtypes takes f, b, w, i and c, got #{bad.join(', ')}" unless bad.empty? && !options[:dtypes].empty?
   abort "gpu-kernel-aot: --max-rank takes 1 to 4" unless (1..4).cover?(options[:max_rank])
   missing = programs.reject { |p| File.file?(p) }
   abort "gpu-kernel-aot: no such file: #{missing.join(', ')}" unless missing.empty?

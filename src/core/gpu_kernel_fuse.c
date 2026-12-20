@@ -28,9 +28,10 @@ static void cat_shape(char *message, size_t size, const uint32_t *shape, uint32_
 gpu_kernel_fuse_status gpu_kernel_fuse_plan_make(const gpu_kernel_fuse_arg *args, int argc,
                                                  int coords, gpu_kernel_fuse_plan *plan,
                                                  char *message, size_t message_size) {
+  static const char dtype_letters[5] = "fbwic";
   char kind[GPU_KERNEL_FUSE_MAX_ARGS];
-  char letter[GPU_KERNEL_FUSE_MAX_ARGS];   /* the dtype: f, b, w or i */
-  int int_arrays = 0;
+  char letter[GPU_KERNEL_FUSE_MAX_ARGS];   /* the dtype: f, b, w, i or c */
+  int non_f32_arrays = 0;
 
   if (message_size > 0) message[0] = '\0';
 
@@ -44,8 +45,10 @@ gpu_kernel_fuse_status gpu_kernel_fuse_plan_make(const gpu_kernel_fuse_arg *args
       continue;
     }
     kind[i] = 'e';
-    letter[i] = "fbwi"[args[i].dtype & 3];
-    if (args[i].dtype != 0) int_arrays = 1;
+    int dt = args[i].dtype;
+    if (dt < 0 || dt > 4) dt = 0;
+    letter[i] = dtype_letters[dt];
+    if (dt != 0) non_f32_arrays = 1;
     if (args[i].ndim > plan->ndim) plan->ndim = args[i].ndim;
     plan->arrays++;
   }
@@ -105,7 +108,7 @@ gpu_kernel_fuse_status gpu_kernel_fuse_plan_make(const gpu_kernel_fuse_arg *args
 
   /* An Integer is an int in the shader, whatever the arrays are: there it is
    * a number without a dtype, like an Integer written in the block. */
-  int typed = int_arrays;
+  int typed = non_f32_arrays;
   for (int i = 0; i < argc; i++) {
     if (args[i].kind != GPU_KERNEL_FUSE_INTEGER) continue;
     if (args[i].integer < INT32_MIN || args[i].integer > INT32_MAX) {

@@ -129,6 +129,27 @@ module GPU
       Expr.new(:neg, [Expr.numeric(self, "-")])
     end
 
+    def real
+      Expr.new(:real, [Expr.numeric(self, "real")])
+    end
+
+    def imag
+      Expr.new(:imag, [Expr.numeric(self, "imag")])
+    end
+
+    def conj
+      Expr.new(:conj, [Expr.numeric(self, "conj")])
+    end
+    alias conjugate conj
+
+    def abs
+      Expr.new(:abs, [Expr.numeric(self, "abs")])
+    end
+
+    def angle
+      Expr.new(:angle, [Expr.numeric(self, "angle")])
+    end
+
     # GLSL for a tree without loops. Kernel.source_for handles the general
     # case, where a loop needs statements as well as an expression.
     def to_glsl
@@ -204,7 +225,8 @@ module GPU
   # ints otherwise. So a kernel over GPU::SFloat arrays is all floats, as it
   # was before there were other dtypes.
   class Codegen
-    RANK = { weak: 0, u8: 1, u16: 2, i32: 3, f32: 4 }.freeze
+    RANK = { weak: 0, u8: 1, u16: 2, i32: 3, f32: 4, c64: 5 }.freeze
+    CAST_NAMES = { f32: "float", u8: "uint8", u16: "uint16", i32: "int32" }.freeze
 
     # Built-ins that GLSL also has for int. The others turn an int into a float.
     INT_FUNCS = [:abs, :sign, :min, :max, :clamp].freeze
@@ -216,10 +238,12 @@ module GPU
       i32: ["-2147483648.0", "2147483648.0", "(-2147483647 - 1)", "2147483647"]
     }.freeze
 
-    # Functions a shader gets only when the expression uses them. Both follow
-    # mruby-gpu-narray (shader/elementwise.comp): integer division rounds
-    # toward negative infinity and x / 0 is 0; a float becomes an integer by
-    # truncating toward zero and saturating, and NaN becomes 0.
+    # Functions a shader gets only when the expression uses them. Integer rules
+    # follow mruby-gpu-narray (shader/elementwise.comp) and complex rules follow
+    # mruby-gpu-narray (shader/complex.comp) and NumPy's complex64 loops:
+    # `precise` prevents FMA contraction, Smith's division avoids overflow and
+    # underflow, a 0+0i divisor divides each part by +0, and complex_abs is
+    # overflow/underflow-safe hypot.
     #
     # Integer arithmetic is done on uints, here and in #emit_as. GLSL's ints
     # wrap around, but Metal, which MoltenVK compiles to, treats an overflow
@@ -242,12 +266,132 @@ module GPU
             return y == 0 ? 0 : int(q);
         }
       GLSL
-      saturate: <<~GLSL
+      saturate: <<~GLSL,
         int saturate(float f, float lo, float hi, int ilo, int ihi) {
             if ((floatBitsToUint(f) & 0x7fffffffu) > 0x7f800000u) { return 0; }
             if (f <= lo) { return ilo; }
             if (f >= hi) { return ihi; }
             return int(f);
+        }
+      GLSL
+      complex_add: <<~GLSL,
+        vec2 complex_add(vec2 x, vec2 y) {
+            precise float re = x.x + y.x;
+            precise float im = x.y + y.y;
+            return vec2(re, im);
+        }
+      GLSL
+      complex_sub: <<~GLSL,
+        vec2 complex_sub(vec2 x, vec2 y) {
+            precise float re = x.x - y.x;
+            precise float im = x.y - y.y;
+            return vec2(re, im);
+        }
+      GLSL
+      complex_add_real: <<~GLSL,
+        vec2 complex_add_real(vec2 x, float s) {
+            precise float re = x.x + s;
+            uint im = floatBitsToUint(x.y);
+            if (im == 0x80000000u) { im = 0u; }
+            return vec2(re, uintBitsToFloat(im));
+        }
+      GLSL
+      complex_sub_real: <<~GLSL,
+        vec2 complex_sub_real(vec2 x, float s) {
+            precise float re = x.x - s;
+            return vec2(re, x.y);
+        }
+      GLSL
+      complex_rsub_real: <<~GLSL,
+        vec2 complex_rsub_real(float s, vec2 y) {
+            precise float re = s - y.x;
+            uint wy = floatBitsToUint(y.y);
+            uint im = (wy & 0x7fffffffu) == 0u ? 0u : (wy ^ 0x80000000u);
+            return vec2(re, uintBitsToFloat(im));
+        }
+      GLSL
+      complex_mul: <<~GLSL,
+        vec2 complex_mul(vec2 x, vec2 y) {
+            precise float re = x.x * y.x - x.y * y.y;
+            precise float im = x.x * y.y + x.y * y.x;
+            return vec2(re, im);
+        }
+      GLSL
+      complex_scale: <<~GLSL,
+        vec2 complex_scale(vec2 x, float s) {
+            precise float re = x.x * s;
+            precise float im = x.y * s;
+            return vec2(re, im);
+        }
+      GLSL
+      complex_over_zero: <<~GLSL,
+        float complex_over_zero(float v) {
+            uint w = floatBitsToUint(v);
+            uint m = w & 0x7fffffffu;
+            if (m == 0u || m > 0x7f800000u) { return uintBitsToFloat(0x7fc00000u); }
+            return uintBitsToFloat((w & 0x80000000u) | 0x7f800000u);
+        }
+      GLSL
+      complex_div: <<~GLSL,
+        vec2 complex_div(vec2 x, vec2 y) {
+            if (((floatBitsToUint(y.x) | floatBitsToUint(y.y)) & 0x7fffffffu) == 0u) {
+                return vec2(complex_over_zero(x.x), complex_over_zero(x.y));
+            }
+            precise float re, im;
+            if (abs(y.x) >= abs(y.y)) {
+                precise float rat = y.y / y.x;
+                precise float scl = 1.0 / (y.x + y.y * rat);
+                re = (x.x + x.y * rat) * scl;
+                im = (x.y - x.x * rat) * scl;
+            } else {
+                precise float rat = y.x / y.y;
+                precise float scl = 1.0 / (y.y + y.x * rat);
+                re = (x.x * rat + x.y) * scl;
+                im = (x.y * rat - x.x) * scl;
+            }
+            return vec2(re, im);
+        }
+      GLSL
+      complex_div_real: <<~GLSL,
+        vec2 complex_div_real(vec2 x, float s) {
+            if ((floatBitsToUint(s) & 0x7fffffffu) == 0u) {
+                return vec2(complex_over_zero(x.x), complex_over_zero(x.y));
+            }
+            precise float re = x.x / s;
+            precise float im = x.y / s;
+            return vec2(re, im);
+        }
+      GLSL
+      complex_conj: <<~GLSL,
+        vec2 complex_conj(vec2 z) {
+            return vec2(z.x, uintBitsToFloat(floatBitsToUint(z.y) ^ 0x80000000u));
+        }
+      GLSL
+      complex_abs: <<~GLSL,
+        float complex_abs(vec2 z) {
+            uint mr = floatBitsToUint(z.x) & 0x7fffffffu;
+            uint mi = floatBitsToUint(z.y) & 0x7fffffffu;
+            if (mr == 0x7f800000u || mi == 0x7f800000u) { return uintBitsToFloat(0x7f800000u); }
+            if (mr > 0x7f800000u || mi > 0x7f800000u) { return uintBitsToFloat(0x7fc00000u); }
+            float x = uintBitsToFloat(mr);
+            float y = uintBitsToFloat(mi);
+            float big = max(x, y);
+            float small = min(x, y);
+            if (small <= big * 0.000244140625) { return big; }
+            precise float r = small / big;
+            precise float h = big * sqrt(1.0 + r * r);
+            return h;
+        }
+      GLSL
+      complex_angle: <<~GLSL
+        float complex_angle(vec2 z) {
+            if (z.x == 0.0 && z.y == 0.0) {
+                bool negx = (floatBitsToUint(z.x) & 0x80000000u) != 0u;
+                bool negy = (floatBitsToUint(z.y) & 0x80000000u) != 0u;
+                float a = negx ? 3.1415927 : 0.0;
+                return negy ? -a : a;
+            }
+            return atan(z.y, z.x);
         }
       GLSL
     }.freeze
@@ -269,6 +413,7 @@ module GPU
       @vars = vars
       @default_type = default
       @default = Codegen.glsl(default)
+      @real_default = (default == :f32 || default == :c64) ? :float : :int
       @rank = rank
       @tmp = 0
       @scopes = [{}]    # per open block: loop node -> [accumulator name, :int / :float]
@@ -280,9 +425,10 @@ module GPU
       @coords = []
     end
 
-    # :int or :float for a type, nil for :weak.
+    # :int, :float or :vec2 for a type, nil for :weak.
     def self.glsl(type)
       return nil if type == :weak
+      return :vec2 if type == :c64
       type == :f32 ? :float : :int
     end
 
@@ -310,19 +456,23 @@ module GPU
     # An operation on such numbers does not; see #computed_as.
     WEAK_LEAVES = [:const, :var, :idx, :index, :acc].freeze
 
-    # What `e` is computed in, :int or :float, when its user wants `want`.
-    # A node with a dtype is computed in it. A single weak number is computed
-    # as what its user wants. An operation on weak numbers alone (7 / 2,
-    # row * 10 + col, a where between two Integers) is computed in the first
-    # array's type whoever uses it, and converted afterwards: so 7 / 2 is 3
-    # over an integer array and 3.5 over a GPU::SFloat, in any place.
+    # What `e` is computed in, :int, :float or :vec2, when its user wants
+    # `want`. A node with a dtype is computed in it. A single weak number is
+    # computed as what its user wants (or :float if the user wants :vec2). An
+    # operation on weak numbers alone (7 / 2, row * 10 + col, a where between
+    # two Integers) is computed in the first array's real kind whoever uses it,
+    # and converted afterwards: so 7 / 2 is 3 over an integer array and 3.5
+    # over a GPU::SFloat or GPU::SComplex, in any place.
     def computed_as(e, want = nil)
       as = Codegen.glsl(type(e))
       return as if as
-      WEAK_LEAVES.include?(e.op) ? (want || @default) : @default
+      if WEAK_LEAVES.include?(e.op)
+        return (want == :vec2 ? :float : want) || @real_default
+      end
+      @real_default
     end
 
-    # The GLSL for `e`, as an int or a float when `want` says so.
+    # The GLSL for `e`, as an int, float or vec2 when `want` says so.
     def expr(e, want = nil)
       t = type(e)
       return condition(e) if t == :bool
@@ -330,6 +480,15 @@ module GPU
       s, have = emit_as(e, as)
       want ||= as
       return s if have == want
+      if want == :vec2
+        return "vec2(#{s}, 0.0)" if have == :float
+        return "vec2(float(#{s}), 0.0)"
+      end
+      if have == :vec2
+        raise TypeError,
+              "a complex expression cannot be used where a real number is expected; " \
+              "use .real, .imag or .abs"
+      end
       return "float(#{s})" if want == :float
       # An operation on numbers without a dtype, computed in floats over a
       # GPU::SFloat and used among integers: converted as int32() converts.
@@ -347,17 +506,53 @@ module GPU
       when :acc
         @acc_types[e.object_id] ||
           raise(ArgumentError, "a loop variable was used outside its iterate block")
-      when :cast  then e.args[0]
+      when :cast
+        if type(e.args[1]) == :c64
+          raise TypeError,
+                "cannot convert a complex value with #{CAST_NAMES[e.args[0]]}(); " \
+                "use .real, .imag or .abs"
+        end
+        e.args[0]
+      when :real, :imag
+        at = type(e.args[0])
+        at == :c64 ? :f32 : at
+      when :conj
+        type(e.args[0])
+      when :abs
+        at = type(e.args[0])
+        at == :c64 ? :f32 : at
+      when :angle
+        type(e.args[0])
+        :f32
+      when :complex
+        if e.args.size == 2 && (type(e.args[0]) == :c64 || type(e.args[1]) == :c64)
+          raise TypeError, "complex(re, im) requires real arguments, got complex"
+        end
+        e.args.each { |a| type(a) }
+        :c64
       when :loop  then loop_type(e)
-      when :where then Codegen.wider(type(e.args[1]), type(e.args[2]))
+      when :where
+        type(e.args[0])
+        Codegen.wider(type(e.args[1]), type(e.args[2]))
       when :neg, :+, :-, :*, :/ then widest(e.args)
+      when :>, :<, :>=, :<=
+        if type(e.args[0]) == :c64 || type(e.args[1]) == :c64
+          raise TypeError,
+                "comparison #{e.op} is not supported for complex values; " \
+                "compare .real, .imag or .abs"
+        end
+        :bool
+      when :==, :!=, :and, :or, :not
+        e.args.each { |a| type(a) }
+        :bool
       else
         if e.bool?
           :bool
-        elsif INT_FUNCS.include?(e.op)
-          widest(e.args)
         else
-          :f32
+          if e.args.any? { |a| type(a) == :c64 }
+            raise TypeError, "#{e.op} is not supported for complex values"
+          end
+          INT_FUNCS.include?(e.op) ? widest(e.args) : :f32
         end
       end
     end
@@ -401,8 +596,8 @@ module GPU
       v == -2147483648 ? "(-2147483647 - 1)" : v.to_s
     end
 
-    # [GLSL, :int or :float]. `as` is what the node computes in; a leaf that
-    # is an int in the shader says so, and #expr converts it.
+    # [GLSL, :int, :float or :vec2]. `as` is what the node computes in; a leaf
+    # that is an int in the shader says so, and #expr converts it.
     def emit_as(e, as)
       case e.op
       when :var
@@ -419,18 +614,61 @@ module GPU
           raise(ArgumentError, "a loop variable was used outside its iterate block"),
          @acc_class[e.object_id]]
       when :index then ["#{as}(#{coordinate(e.args[0])})", as]
+      when :real
+        if type(e.args[0]) == :c64
+          ["#{expr(e.args[0], :vec2)}.x", :float]
+        else
+          [expr(e.args[0], as), as]
+        end
+      when :imag
+        if type(e.args[0]) == :c64
+          ["#{expr(e.args[0], :vec2)}.y", :float]
+        else
+          [as == :int ? "0" : "0.0", as]
+        end
+      when :conj
+        if type(e.args[0]) == :c64
+          need(:complex_conj)
+          ["complex_conj(#{expr(e.args[0], :vec2)})", :vec2]
+        else
+          [expr(e.args[0], as), as]
+        end
+      when :abs
+        if type(e.args[0]) == :c64
+          need(:complex_abs)
+          ["complex_abs(#{expr(e.args[0], :vec2)})", :float]
+        else
+          ["abs(#{expr(e.args[0], as)})", as]
+        end
+      when :angle
+        need(:complex_angle)
+        if type(e.args[0]) == :c64
+          ["complex_angle(#{expr(e.args[0], :vec2)})", :float]
+        else
+          ["complex_angle(vec2(#{expr(e.args[0], :float)}, 0.0))", :float]
+        end
+      when :complex
+        if e.args.size == 1
+          [expr(e.args[0], :vec2), :vec2]
+        else
+          re_s = expr(e.args[0], :float)
+          im_s = expr(e.args[1], :float)
+          ["vec2(#{re_s}, #{im_s})", :vec2]
+        end
       when :neg
         s = expr(e.args[0], as)
         return ["int(0u - uint(#{s}))", as] if as == :int
         # "--7.0" would be GLSL's decrement.
         [s.start_with?("-") ? "(-(#{s}))" : "(-#{s})", as]
       when :+, :-, :*
+        return emit_complex_binop(e) if as == :vec2
         if as == :int
           ["int(uint(#{expr(e.args[0], as)}) #{e.op} uint(#{expr(e.args[1], as)}))", as]
         else
           ["(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})", as]
         end
       when :/
+        return emit_complex_binop(e) if as == :vec2
         if as == :int
           need(:floor_div)
           ["floor_div(#{expr(e.args[0], as)}, #{expr(e.args[1], as)})", as]
@@ -447,6 +685,60 @@ module GPU
       end
     end
 
+    def emit_complex_binop(e)
+      a, b = e.args
+      lc = type(a) == :c64
+      rc = type(b) == :c64
+      case e.op
+      when :+
+        if lc && rc
+          need(:complex_add)
+          ["complex_add(#{expr(a, :vec2)}, #{expr(b, :vec2)})", :vec2]
+        elsif lc
+          need(:complex_add_real)
+          ["complex_add_real(#{expr(a, :vec2)}, #{expr(b, :float)})", :vec2]
+        else
+          sa = expr(a, :float)
+          sb = expr(b, :vec2)
+          need(:complex_add_real)
+          ["complex_add_real(#{sb}, #{sa})", :vec2]
+        end
+      when :-
+        if lc && rc
+          need(:complex_sub)
+          ["complex_sub(#{expr(a, :vec2)}, #{expr(b, :vec2)})", :vec2]
+        elsif lc
+          need(:complex_sub_real)
+          ["complex_sub_real(#{expr(a, :vec2)}, #{expr(b, :float)})", :vec2]
+        else
+          need(:complex_rsub_real)
+          ["complex_rsub_real(#{expr(a, :float)}, #{expr(b, :vec2)})", :vec2]
+        end
+      when :*
+        if lc && rc
+          need(:complex_mul)
+          ["complex_mul(#{expr(a, :vec2)}, #{expr(b, :vec2)})", :vec2]
+        elsif lc
+          need(:complex_scale)
+          ["complex_scale(#{expr(a, :vec2)}, #{expr(b, :float)})", :vec2]
+        else
+          sa = expr(a, :float)
+          sb = expr(b, :vec2)
+          need(:complex_scale)
+          ["complex_scale(#{sb}, #{sa})", :vec2]
+        end
+      when :/
+        need(:complex_over_zero)
+        if lc && !rc
+          need(:complex_div_real)
+          ["complex_div_real(#{expr(a, :vec2)}, #{expr(b, :float)})", :vec2]
+        else
+          need(:complex_div)
+          ["complex_div(#{expr(a, :vec2)}, #{expr(b, :vec2)})", :vec2]
+        end
+      end
+    end
+
     def condition(e)
       case e.op
       when :bconst then e.args[0] ? "true" : "false"
@@ -454,7 +746,12 @@ module GPU
       when :and    then "(#{expr(e.args[0])} && #{expr(e.args[1])})"
       when :or     then "(#{expr(e.args[0])} || #{expr(e.args[1])})"
       else
-        as = Codegen.glsl(widest(e.args)) || @default
+        as = Codegen.glsl(widest(e.args)) || @real_default
+        if as == :vec2 && e.op != :== && e.op != :!=
+          raise TypeError,
+                "comparison #{e.op} is not supported for complex values; " \
+                "compare .real, .imag or .abs"
+        end
         "(#{expr(e.args[0], as)} #{e.op} #{expr(e.args[1], as)})"
       end
     end
@@ -583,6 +880,28 @@ module GPU
       define_method(name) { |a| Expr.new(:cast, [type, Expr.numeric(a, name.to_s)]) }
     end
 
+    # Complex accessors and constructor inside a traced block.
+    def real(a)
+      Expr.new(:real, [Expr.numeric(a, "real")])
+    end
+
+    def imag(a)
+      Expr.new(:imag, [Expr.numeric(a, "imag")])
+    end
+
+    def conj(a)
+      Expr.new(:conj, [Expr.numeric(a, "conj")])
+    end
+    alias conjugate conj
+
+    def angle(a)
+      Expr.new(:angle, [Expr.numeric(a, "angle")])
+    end
+
+    def complex(*args)
+      GPU.complex(*args)
+    end
+
     # iterate(init, count) { |acc, i| ... } -> the value of acc after `count`
     # rounds of acc = block(acc, i). A real GLSL `for` loop; `count` must be
     # an Integer at trace time, `i` is the round as a float (0, 1, ...).
@@ -668,7 +987,7 @@ module GPU
     # order: element i of a UInt8 array is bits 8 * (i % 4) and up of word
     # i / 4. That is how mruby-gpu-narray stores them, and it needs no 8-bit
     # or 16-bit storage feature of the device.
-    WORD = { f32: "float", i32: "int", u8: "uint", u16: "uint" }.freeze
+    WORD = { f32: "float", i32: "int", u8: "uint", u16: "uint", c64: "vec2" }.freeze
 
     # GLSL for element `i` (the name of a uint) of the buffer `buf`.
     def self.load(type, buf, i)
@@ -679,21 +998,22 @@ module GPU
       end
     end
 
-    # "float x = a[idx];" and the like.
+    # "float x = a[idx];", "vec2 x = a[idx];" and the like.
     def self.declare(type, name, value)
-      "#{type == :f32 ? 'float' : 'int'} #{name} = #{value};"
+      glsl_type = type == :c64 ? "vec2" : (type == :f32 ? "float" : "int")
+      "#{glsl_type} #{name} = #{value};"
     end
 
     # main(), and what it needs before it. `body` is the lines that load the
     # inputs and prepare the result for the element `idx`; `result` is the
     # GLSL of its value.
     #
-    # One thread per element where an element is a word. For UInt8 and UInt16
-    # one thread owns one whole output word, 4 or 2 elements, so that no two
-    # threads write the same word.
+    # One thread per element where an element is a word (or vec2). For UInt8
+    # and UInt16 one thread owns one whole output word, 4 or 2 elements, so
+    # that no two threads write the same word.
     def self.main(out, out_type, body, result, note)
       text = body.map { |l| "    #{l}\n" }.join
-      if out_type == :f32 || out_type == :i32
+      if out_type == :f32 || out_type == :i32 || out_type == :c64
         return <<~GLSL
           // generated by #{note}
           void main() {
@@ -891,6 +1211,11 @@ module GPU
     def self.reduce_source(tree, inputs, reduce, types)
       identity, combine, _code = REDUCE[reduce]
       gen = generator(2, inputs, types)
+      if gen.type(tree) == :c64
+        raise TypeError,
+              "reduce: #{reduce} requires a real expression, got complex; " \
+              "use .real, .imag or .abs"
+      end
       result = gen.expr(tree, :float)
       pc, coords = coordinates(gen.coords)
       if inputs > 2
@@ -941,6 +1266,11 @@ module GPU
     def self.reduce_axis_source(tree, inputs, reduce, types)
       identity, combine = AXIS_REDUCE[reduce]
       gen = generator(2, inputs, types)
+      if gen.type(tree) == :c64
+        raise TypeError,
+              "reduce: #{reduce} requires a real expression, got complex; " \
+              "use .real, .imag or .abs"
+      end
       result = gen.expr(tree, :float)
       if gen.coords.empty?
         pc = <<~GLSL.chomp
@@ -1028,15 +1358,27 @@ module GPU
     end
   end
 
-  # The types of the code generator, in the order of gpu_rt_dtype, and the
-  # classes mruby-gpu-narray has for them.
-  TYPES = [:f32, :u8, :u16, :i32].freeze
-  TYPE_CLASSES = [:SFloat, :UInt8, :UInt16, :Int32].freeze
+  # The types of the code generator, in the order of gpu_rt_dtype (plus c64
+  # for GPU::SComplex), and the classes mruby-gpu-narray has for them.
+  TYPES = [:f32, :u8, :u16, :i32, :c64].freeze
+  TYPE_CLASSES = [:SFloat, :UInt8, :UInt16, :Int32, :SComplex].freeze
 
-  # The gpu_rt_dtype code of an array, or of one of the array classes.
+  # Build a complex expression inside a traced block: GPU.complex(re, im) or
+  # GPU.complex(re) (same as complex(re, im) inside a block).
+  def self.complex(*args)
+    if args.size == 1
+      Expr.new(:complex, [Expr.numeric(args[0], "complex")])
+    elsif args.size == 2
+      Expr.new(:complex, [Expr.numeric(args[0], "complex"), Expr.numeric(args[1], "complex")])
+    else
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)"
+    end
+  end
+
+  # The kernel dtype code of an array, or of one of the array classes.
   # Anything else is float32, and Kernel#call refuses what is not an array.
   def self.dtype_code(obj)
-    (1..3).each do |code|
+    (1...TYPE_CLASSES.size).each do |code|
       klass = const_get(TYPE_CLASSES[code])
       return code if obj.is_a?(klass) || obj.equal?(klass)
     end
@@ -1084,7 +1426,7 @@ module GPU
     list.map do |klass|
       code = (0...TYPE_CLASSES.size).find { |c| klass.equal?(const_get(TYPE_CLASSES[c])) }
       unless code
-        raise TypeError, "dtypes: takes GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32, " \
+        raise TypeError, "dtypes: takes GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32 or GPU::SComplex, " \
                          "got #{klass.inspect}"
       end
       code
@@ -1111,7 +1453,7 @@ module GPU
       elsif multi
         out_codes = out.map { |t| TYPES.index(t) }
         k = Kernel.compile_ex(source, codes, out_codes, reduce_code, shape ? 1 : 0)
-      elsif inputs > 2
+      elsif inputs > 2 || codes.any? { |c| c >= 4 } || TYPES.index(out) >= 4
         k = Kernel.compile_ex(source, codes, [TYPES.index(out)], reduce_code, shape ? 1 : 0)
       else
         k = Kernel.compile(source, inputs, reduce_code,
@@ -1279,15 +1621,16 @@ module GPU
     # "2:bes" -> [2, ["b", "e", "s"], [:f32, :f32, :f32]]
     # "0:es:bi" -> [0, ["e", "s"], [:u8, :weak]]
     #
-    # The third part gives each argument's dtype (f, b, w, i for float32,
-    # uint8, uint16, int32) and is left out when every one is f. A number is
-    # f when it is a Float and i when it is an Integer. An Integer argument
-    # is a number without a dtype, exactly as an Integer written in the block.
+    # The third part gives each argument's dtype (f, b, w, i, c for float32,
+    # uint8, uint16, int32, complex64) and is left out when every one is f. A
+    # number is f when it is a Float and i when it is an Integer. An Integer
+    # argument is a number without a dtype, exactly as an Integer written in
+    # the block.
     def self.parse(signature)
       rank, kinds, dtypes = signature.split(":")
       kinds = (0...kinds.size).map { |i| kinds[i] }
       types = (0...kinds.size).map do |i|
-        type = TYPES["fbwi".index(dtypes ? dtypes[i] : "f")]
+        type = TYPES["fbwic".index(dtypes ? dtypes[i] : "f")]
         kinds[i] == "s" && type == :i32 ? :weak : type
       end
       [rank.to_i, kinds, types]

@@ -5,7 +5,7 @@ themselves, their operators and `rfft` are
 [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray)'s.
 
 In the mruby-gpu-kernel column, `a` and `b` are arrays of any dtype (`GPU::SFloat`,
-`GPU::UInt8`, `GPU::UInt16`, `GPU::Int32`) unless the row says otherwise. Inside a block,
+`GPU::UInt8`, `GPU::UInt16`, `GPU::Int32`, `GPU::SComplex`) unless the row says otherwise. Inside a block,
 keep the expression on the left (`x * 2`, not `2 * x`), and write a branch as
 `where(cond, a, b)`: see the [README](../README.md).
 
@@ -29,4 +29,6 @@ keep the expression on the left (`x * 2`, not `2 * x`), and write a branch as
 | `np.arange(a.size).reshape(a.shape)` | `i` in a `cupy.ElementwiseKernel` body | `index` inside a block | The element's position in row-major order. |
 | `r, c = np.indices(a.shape)` | `i / width`, `i % width` in a kernel body | `row`, `col` inside a block; `index(d)` for dimension `d` | For an image `[height, width]`, `row` is y and `col` is x. A float among floats, an integer among integers. |
 | a Python loop with a fixed count | a loop in the kernel's C body | `iterate(init, n) { \|acc, i\| ... }` inside a block | A GLSL `for` loop. `n` is an Integer when the block is traced. |
+| `cross = fa * np.conj(fb); cross / (np.abs(cross) + 1e-12)` (phase-only correlation cross-power spectrum) | `cupy.fuse(lambda a, b: (a * cupy.conj(b)) / (cupy.abs(a * cupy.conj(b)) + 1e-12))(fa, fb)` | `GPU.fuse { \|a, b\| c = a * b.conj; c / (c.abs + 1e-12) }.call(fa, fb)` (or `GPU.fuse { \|c\| c / (c.abs + 1e-12) }.call(cross)`) | One dispatch on `GPU::SComplex` arrays (1–3D), matching `mruby-gpu-narray` and NumPy `complex64` semantics (`precise` non-FMA multiply, Smith's division, overflow-safe `hypot` for `abs`). Supports `real`, `imag`, `conj`/`conjugate`, `abs`, `angle`, unary `-`, binary `+ - * /` (mixing complex, real arrays, and scalars with broadcasting), `==`/`!=`, `where`, `iterate`, multi-output (e.g. `[c.conj, c.abs]`), and `complex(re, im)` / `GPU.complex(re, im)` construction. |
+| `re + 1j * im` | `re + 1j * im` | `GPU.fuse { \|r, i\| complex(r, i) }.call(re, im)` | Constructs a `GPU::SComplex` array from real arrays/expressions in one dispatch. |
 | (no NumPy equivalent) | `k = cupy.RawKernel(src, 'main')`, then `k((gx, gy, gz), (bx, by, bz), (a, b))` | `k = GPU::RawKernel.new(glsl, buffers: 2, push_constants: 4)` (or `GPU.raw_kernel(...)`), then `k.call(a, b, groups: gx, push: [n].pack("V"))` | **Trusted code only** — compiles GLSL with `glslangValidator` and runs arbitrary shader code on the GPU driver (never pass untrusted input). Workgroup size is declared in GLSL (`local_size_x/y/z`); entry point is `"main"`. Accepts any `GPU::NArray` (including `GPU::SComplex`), multiple outputs, and in-place writes. Returns `nil`. |

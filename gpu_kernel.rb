@@ -45,6 +45,8 @@ module GPU
     ffi_const :GPU_KN_REDUCE_SUM,  1
     ffi_const :GPU_KN_REDUCE_MIN,  2
     ffi_const :GPU_KN_REDUCE_MAX,  3
+    ffi_const :GPU_KN_DTYPE_COMPLEX64, 4
+    ffi_func :gpu_kn_buffer_dtype,        [:ptr], :long
     ffi_func :gpu_kn_max_storage_buffers, [], :int64
     ffi_func :gpu_kn_compile,             [:str, :size_t, :int64, :int64, :int64, :int64, :int64], :ptr
     ffi_func :gpu_kn_compile_fused,       [:str, :size_t, :int64, :int64, :int64], :ptr
@@ -322,16 +324,6 @@ module GPU
         unless NArray.buffer?(v)
           raise TypeError, "GPU::Kernel#call expects a GPU::NArray, got #{v.class}"
         end
-        # A GPU::SComplex of shape S is a float32 buffer of shape S + [2]. As a
-        # float32 array its real and imaginary parts would be separate
-        # elements, and the result would not be complex: refuse it, as
-        # GPU.fuse does.
-        if v.is_a?(GPU::SComplex)
-          raise TypeError,
-                "a kernel takes GPU::SFloat, GPU::UInt8, GPU::UInt16 and GPU::Int32 arrays, " \
-                "got #{v.class} as argument #{i + 1} (a block has no complex numbers; " \
-                "take #real or #magnitude first)"
-        end
         i += 1
       end
 
@@ -365,7 +357,7 @@ module GPU
         codes = []
         i = 0
         while i < args.size
-          codes << GPU::Native.gpu_core_buffer_dtype(args[i].handle)
+          codes << GPU::KNative.gpu_kn_buffer_dtype(args[i].handle)
           i += 1
         end
         GPU::KNative.gpu_kn_call_args_reset
@@ -565,6 +557,7 @@ module GPU
       return GPU::UInt8 if code == GPU::Native::GPU_CORE_DTYPE_UINT8
       return GPU::UInt16 if code == GPU::Native::GPU_CORE_DTYPE_UINT16
       return GPU::Int32 if code == GPU::Native::GPU_CORE_DTYPE_INT32
+      return GPU::SComplex if code == GPU::KNative::GPU_KN_DTYPE_COMPLEX64
       GPU::SFloat
     end
   end
@@ -679,12 +672,12 @@ module GPU
           status = GPU::KNative.gpu_kn_args_add_int(v)
         elsif v.is_a?(Float)
           status = GPU::KNative.gpu_kn_args_add_float(v)
-        elsif !v.is_a?(GPU::SComplex) && NArray.buffer?(v)
+        elsif NArray.buffer?(v)
           status = GPU::KNative.gpu_kn_args_add_array(v.handle)
         else
           raise TypeError,
-                "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32) and numbers, " \
-                "got #{v.class} as argument #{i + 1}"
+                "GPU.fuse takes arrays (GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32, GPU::SComplex) " \
+                "and numbers, got #{v.class} as argument #{i + 1}"
         end
         GPU.raise_last if status != 0
         i += 1
@@ -711,11 +704,11 @@ module GPU
         shape = v[1]
       end
       dtype = -1
-      dtype = "fbwi".index(letter) || -1 if letter.is_a?(String) && letter.size == 1
+      dtype = "fbwic".index(letter) || -1 if letter.is_a?(String) && letter.size == 1
       if dtype < 0 || !shape.is_a?(Array) || shape.size < 1 || shape.size > GPU::KNative::GPU_KN_FUSE_MAX_DIMS
         raise ArgumentError,
               "signature_for takes a number, or [dtype, shape] for an array " \
-              "(\"f\", \"b\", \"w\" or \"i\", and 1 to #{GPU::KNative::GPU_KN_FUSE_MAX_DIMS} extents), " \
+              "(\"f\", \"b\", \"w\", \"i\" or \"c\", and 1 to #{GPU::KNative::GPU_KN_FUSE_MAX_DIMS} extents), " \
               "got #{v.inspect} as argument #{i + 1}"
       end
       extents = [0, 0, 0, 0]

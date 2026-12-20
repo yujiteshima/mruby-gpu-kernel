@@ -97,6 +97,74 @@ static uint32_t elements_per_thread(long dtype) {
   return dtype == GPU_CORE_DTYPE_UINT8 ? 4 : dtype == GPU_CORE_DTYPE_UINT16 ? 2 : 1;
 }
 
+static int buf_is_complex(const gpu_core_buffer *buf) {
+  return buf && (gpu_core_buffer_tag(buf) & GPU_KN_TAG_COMPLEX) != 0;
+}
+
+long gpu_kn_buffer_dtype(const gpu_core_buffer *buf) {
+  if (!buf) return GPU_CORE_DTYPE_FLOAT32;
+  return buf_is_complex(buf) ? GPU_KN_DTYPE_COMPLEX64 : gpu_core_buffer_dtype(buf);
+}
+
+static size_t kn_dtype_size(long dtype) {
+  return dtype == GPU_KN_DTYPE_COMPLEX64 ? 2 * sizeof(float) : gpu_core_dtype_size(dtype);
+}
+
+/* Logical shape and element count of `buf`. A complex array of shape S is a
+ * float32 buffer of shape S + [2] with GPU_KN_TAG_COMPLEX set; callers see S
+ * and half the physical float32 count. */
+static long buf_logical_shape(const gpu_core_buffer *buf, uint32_t *out_ndim,
+                              uint32_t out_shape[GPU_CORE_MAX_DIMS], size_t *out_count) {
+  const long pndim = gpu_core_buffer_ndim(buf);
+  if (buf_is_complex(buf)) {
+    if (gpu_core_buffer_dtype(buf) != GPU_CORE_DTYPE_FLOAT32 ||
+        pndim < 2 || pndim > GPU_CORE_MAX_DIMS ||
+        gpu_core_buffer_dim(buf, pndim - 1) != 2) {
+      return gpu_core_fail(GPU_CORE_SHAPE, "malformed complex buffer");
+    }
+    const uint32_t ndim = (uint32_t)(pndim - 1);
+    if (out_shape) {
+      for (uint32_t d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+        out_shape[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, (long)d) : 0;
+      }
+    }
+    if (out_ndim) *out_ndim = ndim;
+    if (out_count) *out_count = gpu_core_buffer_count(buf) / 2;
+    return 0;
+  }
+  const uint32_t ndim = (uint32_t)pndim;
+  if (out_shape) {
+    for (uint32_t d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+      out_shape[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, (long)d) : 0;
+    }
+  }
+  if (out_ndim) *out_ndim = ndim;
+  if (out_count) *out_count = gpu_core_buffer_count(buf);
+  return 0;
+}
+
+static gpu_core_buffer *create_output_buffer(long dtype, uint32_t ndim,
+                                             const uint32_t shape[GPU_CORE_MAX_DIMS]) {
+  if (dtype == GPU_KN_DTYPE_COMPLEX64) {
+    if (ndim < 1 || ndim >= GPU_CORE_MAX_DIMS) {
+      gpu_core_fail(GPU_CORE_SHAPE,
+        "a complex array has 1 to %d dimensions, got %u",
+        GPU_CORE_MAX_DIMS - 1, (unsigned)ndim);
+      return NULL;
+    }
+    uint32_t cs[GPU_CORE_MAX_DIMS] = { 0, 0, 0, 0 };
+    for (uint32_t d = 0; d < ndim; d++) cs[d] = shape[d];
+    cs[ndim] = 2;
+    gpu_core_buffer *buf = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE,
+                                                  GPU_CORE_DTYPE_FLOAT32,
+                                                  ndim + 1, cs[0], cs[1], cs[2], cs[3]);
+    if (buf) gpu_core_buffer_set_tag(buf, gpu_core_buffer_tag(buf) | GPU_KN_TAG_COMPLEX);
+    return buf;
+  }
+  return gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, dtype,
+                                ndim, shape[0], shape[1], shape[2], shape[3]);
+}
+
 static uint32_t max_elements_per_thread(const gpu_kernel *k) {
   uint32_t per = 1;
   for (int i = 0; i < k->outputs; i++) {
@@ -469,7 +537,7 @@ void gpu_kn_dtypes_reset(void) {
 }
 
 static long push_dtype(long **list, size_t *count, size_t *cap, int64_t dtype, const char *what) {
-  if (dtype < 0 || dtype >= GPU_CORE_DTYPE_COUNT) {
+  if (dtype < 0 || dtype >= GPU_KN_DTYPE_COUNT) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "%s: unknown dtype code %lld", what, (long long)dtype);
   }
   if (*count == *cap) {
@@ -520,7 +588,7 @@ static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inpu
     }
     if (in_dtypes) {
       for (int i = 0; i < inputs; i++) {
-        if (in_dtypes[i] < 0 || in_dtypes[i] >= GPU_CORE_DTYPE_COUNT) {
+        if (in_dtypes[i] < 0 || in_dtypes[i] >= GPU_KN_DTYPE_COUNT) {
           compile_failf(GPU_CORE_ARGUMENT, "unknown input dtype code %ld for input %d",
                         in_dtypes[i], i + 1);
           return NULL;
@@ -529,7 +597,7 @@ static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inpu
     }
     if (out_dtypes) {
       for (int i = 0; i < outputs; i++) {
-        if (out_dtypes[i] < 0 || out_dtypes[i] >= GPU_CORE_DTYPE_COUNT) {
+        if (out_dtypes[i] < 0 || out_dtypes[i] >= GPU_KN_DTYPE_COUNT) {
           compile_failf(GPU_CORE_ARGUMENT, "unknown output dtype code %ld for output %d",
                         out_dtypes[i], i + 1);
           return NULL;
@@ -958,15 +1026,22 @@ static long check_inputs(const char *function, const gpu_kernel *k, const gpu_co
   return 0;
 }
 
-/* A buffer's shape, as "[2, 3]". */
+/* A buffer's logical shape, as "[2, 3]". */
 #define KN_SHAPE_TEXT 64
 static const char *shape_text(char out[KN_SHAPE_TEXT], const gpu_core_buffer *buf) {
-  const long ndim = gpu_core_buffer_ndim(buf);
+  uint32_t ndim = 0;
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  if (buf_logical_shape(buf, &ndim, shape, NULL) != 0) {
+    ndim = (uint32_t)gpu_core_buffer_ndim(buf);
+    for (uint32_t d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+      shape[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, (long)d) : 0;
+    }
+  }
   size_t used = 0;
   out[used++] = '[';
-  for (long d = 0; d < ndim && d < GPU_CORE_MAX_DIMS; d++) {
+  for (uint32_t d = 0; d < ndim && d < GPU_CORE_MAX_DIMS; d++) {
     used += (size_t)snprintf(out + used, KN_SHAPE_TEXT - used, d ? ", %u" : "%u",
-                             (unsigned)(uint32_t)gpu_core_buffer_dim(buf, d));
+                             (unsigned)shape[d]);
   }
   snprintf(out + used, KN_SHAPE_TEXT - used, "]");
   return out;
@@ -984,15 +1059,19 @@ static long check_arrays_list(const gpu_kernel *k, gpu_core_buffer *const *bufs,
         "gpu_kn_call_check_arrays: missing buffer for argument %d", i + 1);
     }
   }
-  /* All input arrays must share one shape: [2, 3] with [3, 2] is an error
-   * although the element counts agree. Broadcasting is GPU.fuse's. */
+  /* All input arrays must share one logical shape: [2, 3] with [3, 2] is an
+   * error although the element counts agree. Broadcasting is GPU.fuse's. */
   const gpu_core_buffer *a = bufs[0];
+  uint32_t an = 0;
+  uint32_t as[GPU_CORE_MAX_DIMS];
+  if (buf_logical_shape(a, &an, as, NULL) != 0) return -1;
   for (int i = 1; i < argc; i++) {
     const gpu_core_buffer *b = bufs[i];
-    int same = gpu_core_buffer_ndim(a) == gpu_core_buffer_ndim(b);
-    for (long d = 0; d < GPU_CORE_MAX_DIMS && same; d++) {
-      same = (uint32_t)gpu_core_buffer_dim(a, d) == (uint32_t)gpu_core_buffer_dim(b, d);
-    }
+    uint32_t bn = 0;
+    uint32_t bs[GPU_CORE_MAX_DIMS];
+    if (buf_logical_shape(b, &bn, bs, NULL) != 0) return -1;
+    int same = an == bn;
+    for (uint32_t d = 0; d < an && same; d++) same = as[d] == bs[d];
     if (!same) {
       char sa[KN_SHAPE_TEXT], sb[KN_SHAPE_TEXT];
       return gpu_core_fail(GPU_CORE_SHAPE,
@@ -1004,7 +1083,7 @@ static long check_arrays_list(const gpu_kernel *k, gpu_core_buffer *const *bufs,
    * arrays the binding asks GPU::Kernel#variant for the block compiled
    * again. */
   for (int i = 0; i < argc; i++) {
-    if (gpu_core_buffer_dtype(bufs[i]) != kn_in_dtype(k, i)) return 1;
+    if (gpu_kn_buffer_dtype(bufs[i]) != kn_in_dtype(k, i)) return 1;
   }
   return 0;
 }
@@ -1019,20 +1098,27 @@ long gpu_kn_check_variant(const gpu_kernel *k, int64_t inputs, const gpu_core_bu
                           const gpu_core_buffer *b) {
   if (!k || !a || (inputs == 2 && !b) || inputs < 1 || inputs > 2 || k->fused || k->raw ||
       k->has_axis || k->inputs != inputs || k->outputs != 1 ||
-      gpu_core_buffer_dtype(a) != kn_in_dtype(k, 0) ||
-      (inputs == 2 && gpu_core_buffer_dtype(b) != kn_in_dtype(k, 1))) {
+      gpu_kn_buffer_dtype(a) != kn_in_dtype(k, 0) ||
+      (inputs == 2 && gpu_kn_buffer_dtype(b) != kn_in_dtype(k, 1))) {
     return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
   }
   return 0;
 }
 
-/* Fill the 6 shape push-constant words (s0, s1, e1, s2, e2, e3) from `buf`,
- * padded on the right with 1 to GPU_CORE_MAX_DIMS dimensions. */
+/* Fill the 6 shape push-constant words (s0, s1, e1, s2, e2, e3) from `buf`'s
+ * logical shape, padded on the right with 1 to GPU_CORE_MAX_DIMS dimensions. */
 static void fill_shape_words(const gpu_core_buffer *buf, uint32_t out_words[6]) {
-  const long ndim = gpu_core_buffer_ndim(buf);
+  uint32_t ndim = 0;
+  uint32_t s[GPU_CORE_MAX_DIMS];
+  if (buf_logical_shape(buf, &ndim, s, NULL) != 0) {
+    ndim = (uint32_t)gpu_core_buffer_ndim(buf);
+    for (uint32_t d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+      s[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, (long)d) : 0;
+    }
+  }
   uint32_t e[GPU_CORE_MAX_DIMS];
-  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) {
-    e[d] = d < ndim ? (uint32_t)gpu_core_buffer_dim(buf, d) : 1;
+  for (uint32_t d = 0; d < GPU_CORE_MAX_DIMS; d++) {
+    e[d] = d < ndim ? s[d] : 1;
   }
   out_words[5] = e[3];                 /* e3 */
   out_words[4] = e[2];                 /* e2 */
@@ -1044,7 +1130,7 @@ static void fill_shape_words(const gpu_core_buffer *buf, uint32_t out_words[6]) 
 
 static long check_input_bytes(const gpu_kernel *k, gpu_core_buffer *const *in, uint32_t n) {
   for (int i = 0; i < k->inputs; i++) {
-    size_t need = (size_t)n * gpu_core_dtype_size(kn_in_dtype(k, i));
+    size_t need = (size_t)n * kn_dtype_size(kn_in_dtype(k, i));
     if (gpu_core_buffer_size(in[i]) < need) {
       return gpu_core_fail(GPU_CORE_SHAPE, "argument %d holds %lld bytes and the kernel reads %lld",
                            i + 1, (long long)gpu_core_buffer_size(in[i]), (long long)need);
@@ -1144,8 +1230,7 @@ static long dispatch_multi_outputs(gpu_kernel *k, gpu_core_buffer *const *in, ui
   }
 
   for (int i = 0; i < n_out; i++) {
-    out_bufs[i] = gpu_core_buffer_create(0, GPU_CORE_BUFFER_STORAGE, kn_out_dtype(k, i),
-                                         ndim, shape[0], shape[1], shape[2], shape[3]);
+    out_bufs[i] = create_output_buffer(kn_out_dtype(k, i), ndim, shape);
     if (!out_bufs[i]) goto fail;
     created++;
   }
@@ -1195,14 +1280,15 @@ gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer 
   }
   gpu_kn_outputs_reset();
   gpu_core_buffer *in[2] = { a, k->inputs == 2 ? b : NULL };
-  const uint32_t n = (uint32_t)gpu_core_buffer_count(a);
+  uint32_t ndim = 0;
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  size_t count = 0;
+  if (buf_logical_shape(a, &ndim, shape, &count) != 0) return NULL;
+  const uint32_t n = (uint32_t)count;
   uint32_t pc[KN_SHAPE_WORDS];
   if (prepare_call_n(k, in, n, pc) != 0) return NULL;
 
-  const long ndim = gpu_core_buffer_ndim(a);
-  uint32_t shape[GPU_CORE_MAX_DIMS];
-  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) shape[d] = (uint32_t)gpu_core_buffer_dim(a, d);
-  if (dispatch_multi_outputs(k, in, (uint32_t)ndim, shape, n, pc,
+  if (dispatch_multi_outputs(k, in, ndim, shape, n, pc,
                              (uint32_t)k->words * sizeof(uint32_t), "kernel") < 0) {
     return NULL;
   }
@@ -1210,7 +1296,9 @@ gpu_core_buffer *gpu_kn_call(gpu_kernel *k, gpu_core_buffer *a, gpu_core_buffer 
 }
 
 static long run_reduce(gpu_kernel *k, gpu_core_buffer *const *in, double *out) {
-  const uint32_t n = (uint32_t)gpu_core_buffer_count(in[0]);
+  size_t count = 0;
+  if (buf_logical_shape(in[0], NULL, NULL, &count) != 0) return -1;
+  const uint32_t n = (uint32_t)count;
   uint32_t pc[KN_SHAPE_WORDS];
   if (prepare_call_n(k, in, n, pc) != 0) return -1;
 
@@ -1337,7 +1425,7 @@ long gpu_kn_call_check_variant(const gpu_kernel *k, int64_t inputs, int64_t outp
     return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
   }
   for (int i = 0; i < (int)inputs; i++) {
-    if (!call_bufs[i] || gpu_core_buffer_dtype(call_bufs[i]) != kn_in_dtype(k, i)) {
+    if (!call_bufs[i] || gpu_kn_buffer_dtype(call_bufs[i]) != kn_in_dtype(k, i)) {
       return gpu_core_fail(GPU_CORE_RUNTIME, "GPU::Kernel#variant returned a kernel for other arrays");
     }
   }
@@ -1350,7 +1438,9 @@ long gpu_kn_call_check_axis(const gpu_kernel *k) {
   if (call_argc < 1 || !call_bufs[0]) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_call_check_axis: no input buffer");
   }
-  const long ndim = gpu_core_buffer_ndim(call_bufs[0]);
+  uint32_t ndim_u = 0;
+  if (buf_logical_shape(call_bufs[0], &ndim_u, NULL, NULL) != 0) return -1;
+  const long ndim = (long)ndim_u;
   const int64_t axis_k = k->axis < 0 ? k->axis + ndim : k->axis;
   if (axis_k < 0 || axis_k >= ndim) {
     return gpu_core_fail(GPU_CORE_INDEX,
@@ -1361,21 +1451,25 @@ long gpu_kn_call_check_axis(const gpu_kernel *k) {
 }
 
 static long dispatch_axis(gpu_kernel *k, gpu_core_buffer *const *in) {
-  const long ndim = gpu_core_buffer_ndim(in[0]);
+  uint32_t ndim_u = 0;
+  uint32_t in_shape[GPU_CORE_MAX_DIMS];
+  size_t count = 0;
+  if (buf_logical_shape(in[0], &ndim_u, in_shape, &count) != 0) return -1;
+  const long ndim = (long)ndim_u;
   const int64_t axis_k = k->axis < 0 ? k->axis + ndim : k->axis;
   if (axis_k < 0 || axis_k >= ndim) {
     return gpu_core_fail(GPU_CORE_INDEX,
       "axis %lld is out of bounds for an array of %ld dimension%s",
       (long long)k->axis, ndim, ndim == 1 ? "" : "s");
   }
-  const uint32_t n = (uint32_t)gpu_core_buffer_count(in[0]);
+  const uint32_t n = (uint32_t)count;
   if (check_input_bytes(k, in, n) != 0) return -1;
 
   uint32_t outer = 1, len = 1, inner = 1;
   uint32_t rshape[GPU_CORE_MAX_DIMS] = { 0, 0, 0, 0 };
   uint32_t rndim = 0;
   for (long d = 0; d < ndim; d++) {
-    const uint32_t ext = (uint32_t)gpu_core_buffer_dim(in[0], d);
+    const uint32_t ext = in_shape[d];
     if (d < axis_k) outer *= ext;
     else if (d == axis_k) len = ext;
     else inner *= ext;
@@ -1453,14 +1547,15 @@ long gpu_kn_call_ex(gpu_kernel *k) {
     rc = dispatch_axis(k, in);
     goto out;
   }
-  const uint32_t n = (uint32_t)gpu_core_buffer_count(in[0]);
+  uint32_t ndim = 0;
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  size_t count = 0;
+  if (buf_logical_shape(in[0], &ndim, shape, &count) != 0) goto out;
+  const uint32_t n = (uint32_t)count;
   uint32_t pc[KN_SHAPE_WORDS];
   if (prepare_call_n(k, in, n, pc) != 0) goto out;
 
-  const long ndim = gpu_core_buffer_ndim(in[0]);
-  uint32_t shape[GPU_CORE_MAX_DIMS];
-  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) shape[d] = (uint32_t)gpu_core_buffer_dim(in[0], d);
-  rc = dispatch_multi_outputs(k, in, (uint32_t)ndim, shape, n, pc,
+  rc = dispatch_multi_outputs(k, in, ndim, shape, n, pc,
                               (uint32_t)k->words * sizeof(uint32_t), "kernel");
 out:
   free(heap_in);
@@ -1565,13 +1660,17 @@ static gpu_kernel_fuse_arg *next_arg(void) {
 
 long gpu_kn_args_add_array(gpu_core_buffer *buf) {
   if (!buf) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_kn_args_add_array: no buffer");
+  uint32_t ndim = 0;
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  size_t count = 0;
+  if (buf_logical_shape(buf, &ndim, shape, &count) != 0) return -1;
   gpu_kernel_fuse_arg *a = next_arg();
   if (!a) return -1;
   a->kind = GPU_KERNEL_FUSE_ARRAY;
-  a->dtype = (int)gpu_core_buffer_dtype(buf);
-  a->ndim = (uint32_t)gpu_core_buffer_ndim(buf);
-  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) a->shape[d] = (uint32_t)gpu_core_buffer_dim(buf, d);
-  a->count = gpu_core_buffer_count(buf);
+  a->dtype = (int)gpu_kn_buffer_dtype(buf);
+  a->ndim = ndim;
+  for (long d = 0; d < GPU_CORE_MAX_DIMS; d++) a->shape[d] = shape[d];
+  a->count = count;
   /* The buffers are in the order of the arrays, which is the order of the
    * kernel's bindings. */
   fuse_bufs[fuse_arrays++] = buf;
@@ -1598,7 +1697,8 @@ long gpu_kn_args_add_float(double value) {
 long gpu_kn_args_add_shape(int64_t dtype, int64_t ndim, int64_t d0, int64_t d1, int64_t d2,
                            int64_t d3) {
   const int64_t extent[GPU_CORE_MAX_DIMS] = { d0, d1, d2, d3 };
-  if (dtype < 0 || dtype >= GPU_CORE_DTYPE_COUNT || ndim < 1 || ndim > GPU_CORE_MAX_DIMS) {
+  if (dtype < 0 || dtype >= GPU_KN_DTYPE_COUNT || ndim < 1 || ndim > GPU_CORE_MAX_DIMS ||
+      (dtype == GPU_KN_DTYPE_COMPLEX64 && ndim >= GPU_CORE_MAX_DIMS)) {
     return gpu_core_fail(GPU_CORE_ARGUMENT,
       "gpu_kn_args_add_shape: dtype %lld and %lld dimensions describe no array",
       (long long)dtype, (long long)ndim);
