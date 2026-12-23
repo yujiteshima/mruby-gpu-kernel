@@ -962,9 +962,10 @@ GPU_KERNEL_AOT_ONLY=1 GPU_KERNEL_PRECOMPILE=/path/to/app/main.rb \
 
 This gem then refers to no `posix_spawnp`, `waitpid`, `pipe` or `environ`, writes no
 temporary file, and never runs `glslangValidator`, even where it is installed. The core also
-compiles for tvOS, whose SDK marks `posix_spawnp` as unavailable. Only the build machine
-needs `glslangValidator`, to make the table. The option is about this gem alone: mruby-io,
-for one, which is in mruby's default gembox, starts processes in its `IO.popen`.
+compiles for tvOS, whose SDK refuses the `posix_spawn_file_actions_*` calls of the run-time
+compile. Only the build machine needs `glslangValidator`, to make the table. The option is
+about this gem alone: mruby-io, for one, which is in mruby's default gembox, starts processes
+in its `IO.popen`.
 
 A kernel that is in the table works as in any other build. One that is not raises
 `GPU::CompileError`, whatever the mode is, and counts in `GPU::Kernel.aot_misses`:
