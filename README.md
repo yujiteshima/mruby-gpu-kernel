@@ -11,6 +11,8 @@ a.map { |x| x * 2 + sin(x) }     # this block becomes one compute shader
 
 lowpass = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
 mask = lowpass.call(fx, fy)      # whole arrays, broadcast: [1, 256] with [256, 1] -> [256, 256]
+
+img.map { |x| x.at(0, 1) - x.at(0, -1) }   # stencils: an element and its neighbours
 ```
 
 ## Why
@@ -91,6 +93,10 @@ a.sum { |x| x * 2 + 1 }              # expression + reduction in one dispatch ->
 a.sum(axis: 0) { |x| x * 2 + 1 }     # reduction along an axis -> GPU::SFloat (Float for 1-D)
 a.dot(b)                             # inner product, one dispatch -> Float
 
+a.map { |x| x.at(1) - x.at(-1) }                 # an element's neighbours, by offsets...
+a.map { |x| x[index + 1] - x[index - 1] }        # ...or by coordinates; see "Neighbours" below
+a.map(boundary: :wrap) { |x| x.at(1) }           # outside the array: :clamp, :zero, :reflect or :wrap
+
 k = GPU.kernel { |x| x * 2 }         # a reusable kernel; identical source compiles once
 k = GPU.kernel { |x, y| x - y }      # two inputs, from the block's arity (or arity: 2)
 k = GPU.kernel { |a, b, c| a * b + c }              # 3 or more inputs, up to the device limit
@@ -103,6 +109,7 @@ k.inputs                             # number of input arrays (1, 2, 3, ...)
 k.outputs                            # number of output arrays (1, 2, 3, ...)
 k.reduce                             # nil, :sum, :min or :max
 k.axis                               # nil or the reduction axis Integer
+k.ndim                               # the arrays' dimensions if its block reads neighbours, else nil
 k = GPU.kernel(dtypes: GPU::UInt8) { |x| x + 1 }   # compiled for that dtype at once
 k.dtypes                             # input dtype codes it was compiled for, e.g. [1]
 k.out_dtypes                         # output dtype codes, e.g. [1] or [0, 1]
@@ -133,7 +140,8 @@ complex expressions (`GPU::SComplex`), you also have `real`, `imag`, `conj`
 (`conjugate`), `abs`, `angle` (both as methods `c.abs` and functions `abs(c)`), and
 `complex(re, im)` (or `GPU.complex(re, im)`). You also have the element's position
 (`index`, `row`, `col`) and the conversions `float`, `uint8`, `uint16` and `int32`:
-see "Dtypes and the element's index".
+see "Dtypes and the element's index". And you have the elements around it, `x.at(0, 1)`
+or `x[row, col + 1]`: see "Neighbours: stencils".
 
 ### Control flow: where and iterate
 
@@ -152,7 +160,8 @@ a.map { |x| iterate(x, 20) { |g, i| (g + x / g) * 0.5 } }   # loop: a real GLSL 
   `!` accept. Using one in arithmetic raises `TypeError` before glslang ever sees it.
 - `&` and `|` bind tighter than comparisons in Ruby, so parenthesise: `(x > 1) & (x < 3)`.
 - `iterate(init, count) { |acc, i| ... }` runs the block `count` times with `acc`
-  carrying the value across rounds; `i` is the round number as a float. `count` must be
+  carrying the value across rounds; `i` is the round number, a number without a dtype
+  (below), so it can also be an offset: `x.at(i - 1)`. `count` must be
   an Integer when the block is traced -- a loop bound that depends on the data is not
   expressible. Loops nest. The block is run with `yield`, so its `self` is that of the
   code it is written in: inside a kernel's block, the block's own context, with `sin`,
@@ -344,7 +353,8 @@ that way (`float(x) * float(y)`), so the dot product of integer arrays does not 
 has float32's precision. `a.sum` without a block is mruby-gpu-narray's (over every
 element it is exact), and receives all arguments unchanged (such as `axis:`). With a
 block, `sum` accepts only `axis:` (an `Integer` or `nil`; negative counts from the last
-dimension, out-of-bounds raises `IndexError`, and non-Integer/non-nil raises `TypeError`).
+dimension, out-of-bounds raises `IndexError`, and non-Integer/non-nil raises `TypeError`)
+and the `boundary:` and `cval:` of [neighbours](#neighbours-stencils).
 
 **The element's index** comes from three methods of the block's context:
 
@@ -360,6 +370,109 @@ is 0, so `col` of a one-dimensional array is 0 and `row` is its index. In `GPU.f
 are the position in the result. The shape travels as push constants, so one shader
 serves every shape; a block that asks for no coordinate gets none. Because these are
 methods, a local variable named `row`, `col` or `index` outside the block hides them.
+
+### Neighbours: stencils
+
+A parameter of a block is one element of its array. The elements around it are its
+neighbours, and a block can read any of them:
+
+```ruby
+a.map { |x| x.at(1) - x.at(-1) }                    # a difference: the next less the one before
+img.map { |x| x.at(-1, 0) + x.at(1, 0) + x.at(0, -1) + x.at(0, 1) - x * 4 }   # a 5-point Laplacian
+
+sobel = GPU.fuse do |x|                             # both gradients of an image, in one dispatch
+  [x.at(-1, 1) + x.at(0, 1) * 2 + x.at(1, 1) - x.at(-1, -1) - x.at(0, -1) * 2 - x.at(1, -1),
+   x.at(1, -1) + x.at(1, 0) * 2 + x.at(1, 1) - x.at(-1, -1) - x.at(-1, 0) * 2 - x.at(-1, 1)]
+end
+gx, gy = sobel.call(img)
+
+heat = GPU.fuse { |u, k| u + (u.at(-1) - u * 2 + u.at(1)) * k }     # k is a push constant
+box  = GPU.fuse { |x| iterate(0, 3) { |s, i| iterate(s, 3) { |t, j| t + x.at(i - 1, j - 1) } } / 9.0 }
+img.sum { |x| abs(x.at(0, 1) - x) + abs(x.at(1, 0) - x) }           # total variation: a reduction
+```
+
+**By offsets**, `x.at(1)`, `x.at(-1, 0)`, `x.at(0, 0, 1)`: one offset for each dimension of
+the array, the outermost first. In an image `x.at(-1, 0)` is the pixel above.
+
+**By coordinates**, `x[index + 1]`, `x[row - 1, col]`, `x[index(0), index(1), 0]`: one
+coordinate for each dimension. It need not be near: `x[row, 0]` is the first of the row,
+`x[col, row]` transposes a square, and `x[row, i]` reads where an array of integers says.
+A coordinate below 0 is outside the array; it does not count from the end, as it does in
+an Array. A coordinate written from the element's own is the offset it stands for, so
+`x[row - 1, col]` and `x.at(-1, 0)` make one kernel.
+
+Offsets and coordinates are Integers or integer expressions: the round of an `iterate`, an
+Integer argument of `GPU.fuse`, an element of a `GPU::Int32`. Convert a float with
+`int32()`; without it a float raises `TypeError`. Numbers without a dtype are computed in
+integers there, over `GPU::SFloat` arrays too: `x[row / 2, col / 2]` reads whole rows and
+columns, and enlarges an image two times.
+
+**Outside the array**, `boundary:` says what is read:
+
+| `boundary:` | around `a b c d` | SciPy's `mode` | `numpy.pad`'s `mode` |
+|---|---|---|---|
+| `:clamp`, the default | `a a a` \| `a b c d` \| `d d d` | `nearest` | `edge` |
+| `:zero` | `0 0 0` \| `a b c d` \| `0 0 0`, or `cval:` in place of 0 | `constant` | `constant` |
+| `:reflect` | `c b a` \| `a b c d` \| `d c b` | `reflect` | `symmetric` |
+| `:wrap` | `b c d` \| `a b c d` \| `a b c` | `wrap` | `wrap` |
+
+An offset may be many times the array's extent. `boundary:` is a keyword of `GPU.fuse`,
+`GPU.kernel`, `map`, `map2` and `sum`, for every neighbour in the block, and of a single
+access, where it comes first:
+
+```ruby
+img.map(boundary: :wrap) { |x| x.at(0, 1) - x.at(0, -1) }
+GPU.fuse(boundary: :zero, cval: 255) { |x| x.at(1, 1) }
+img.map { |x| x.at(0, 1, boundary: :reflect) - x[row, col - 1, boundary: :zero] }
+```
+
+`cval:` is a number or an expression, and is converted to the array's dtype as `fill`
+converts a number. It goes with `:zero` only (`ArgumentError`). An access with a
+`boundary:` of its own does not take the `cval:` of the call. A complex one is for a
+`GPU::SComplex` alone, so `GPU.kernel` needs `dtypes: GPU::SComplex` with it.
+
+**Only an input array has neighbours.** `(x * 2).at(1)` raises `TypeError`: `x * 2` is
+computed for this element, and is stored nowhere for the others. Write `x.at(1) * 2`, or
+compute it in a call of its own first. In `GPU.fuse`, a number has none (`TypeError`), and
+an array that is stretched has those it would have if it were written out in full. A
+neighbour has the dtype of its array, so `x.at(1) - x` over a `GPU::UInt8` wraps around, and
+`int32(x.at(1)) - x` does not.
+
+**Dimensions.** A block names its neighbours by 1 to 4 offsets (1 to 3 for a
+`GPU::SComplex`), the same number everywhere in the block (`ArgumentError`), and then takes
+arrays of that many dimensions (`GPU::ShapeError`); in `GPU.fuse` it is the result that has
+that many. `Kernel#ndim` is the number.
+
+**The shader** depends on the block and not on the shape, which travels as push constants:
+arrays of another size need no other shader. A coordinate and an element are found once,
+however often the block names them, so a 3 × 3 stencil loads nine elements and finds two
+rows and two columns beside its own. No load is outside the array, whatever the mode.
+
+```ruby
+puts GPU.kernel_source { |x| x.at(0, 1) - x.at(0, -1) }
+```
+
+```glsl
+uint at_clamp(uint c, int d, uint n) {
+    uint m = d < 0 ? 0u - uint(d) : uint(d);
+    if (d < 0) { return m < c ? c - m : 0u; }
+    return m < n - c ? c + m : n - 1u;
+}
+
+// generated by GPU.kernel
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) { return; }
+    uint c0 = idx / pc.s0;
+    uint c1 = (idx / pc.s1) % pc.e1;
+    float x = a[idx];
+    uint j1 = at_clamp(c1, 1, pc.e1);
+    float t2 = a[c0 * pc.s0 + j1];
+    uint j3 = at_clamp(c1, -1, pc.e1);
+    float t4 = a[c0 * pc.s0 + j3];
+    b[idx] = (t2 - t4);
+}
+```
 
 ### GPU.fuse: whole arrays, broadcast
 
@@ -502,7 +615,7 @@ Pass `axis:` to reduce along one axis (matching `cupy.ReductionKernel`'s `axis`)
 `a.sum(axis: 0) { |x| x * x }` or `GPU.kernel(reduce: :max, axis: -1) { |x, y| x + y }`.
 Each thread owns one output element (`outer * inner`) and loops along the reduced axis
 using push constants `(m, len, inner)` (plus shape words if `index(d)` / `row` / `col`
-is read), returning a `GPU::SFloat` without that axis — or a scalar `Float` for a 1-D
+or a neighbour is read), returning a `GPU::SFloat` without that axis — or a scalar `Float` for a 1-D
 array along `axis: 0` or `-1` (matching NumPy and `mruby-gpu-narray`). Negative axes wrap
 from the end; out-of-bounds axes raise `IndexError`; non-Integer/non-nil axes raise
 `TypeError`; `axis:` without `reduce:` or with multi-output arrays raises `ArgumentError`.
@@ -518,9 +631,10 @@ Reducing an empty axis (`extent == 0`) yields `0.0` for `:sum` and raises
 > indexing, or hit bugs in shader compilers. **Never pass untrusted or user-supplied GLSL
 > to `GPU::RawKernel` or `GPU.raw_kernel`.**
 
-For algorithms the tracer cannot express — neighbor stencils, shared-memory tiles,
-in-place updates, or multiple output buffers — you can compile hand-written GLSL compute
-shaders directly, like `cupy.RawKernel`:
+For algorithms the tracer cannot express — shared-memory tiles, in-place updates, or loops
+whose length depends on the data — you can compile hand-written GLSL compute shaders
+directly, like `cupy.RawKernel`. The example is kept small: as a block it is
+`a.map { |x| x.at(-1) + x + x.at(1) }` ([Neighbours](#neighbours-stencils)).
 
 ```ruby
 stencil = GPU::RawKernel.new(<<~GLSL, buffers: 2, push_constants: 4)
@@ -574,10 +688,12 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
 
 - **No arbitrary Ruby control flow in traced blocks.** `if`, `while`, `&&` and `||`
   cannot be traced; use `where`, `&`/`|`/`!`, and `iterate` with an `Integer` bound
-  known at trace time. There are no data-dependent loop counts and no indexing into
-  neighbouring elements (a block knows its element's index, but reads only that element).
-  Use `GPU::RawKernel` when you need arbitrary indexing, shared memory, or
-  data-dependent loops.
+  known at trace time. There are no data-dependent loop counts. Use `GPU::RawKernel` when
+  you need them, shared memory, or writes to any element but the block's own.
+- **Neighbours are the inputs'.** A block reads its input arrays at
+  [any place](#neighbours-stencils), but nothing that it computes for other elements: a
+  stencil of a stencil's result is two calls. NumPy's own `reflect` (SciPy's `mirror`),
+  which does not repeat the edge, is not among the boundary modes.
 - **`GPU.fuse` limits.** At most 16 arguments (`GPU_KERNEL_FUSE_MAX_ARGS = 16`), and no
   reductions.
 - **Storage buffers and push constants.** The total number of input and output arrays in
@@ -757,12 +873,15 @@ binary, so it is worth writing the call so that the source tells (`gain = 0.5`, 
 float32; `GPU_KERNEL_DTYPES=f,b` (letters as in a [signature](#gpufuse-whole-arrays-broadcast):
 `f`, `b`, `w`, `i`, `c`) compiles for others as well. A shape that is written is kept, and
 an array whose shape is not is given shapes that go with it, of as many dimensions or one
-more. Where no shape is written at all, up to two dimensions are tried.
+more. Where no shape is written at all, up to two dimensions are tried. A block that reads
+neighbours says how many there are.
 
 **Which blocks are compiled at build time.** Tracing runs the block, so the build only
 runs blocks that are plain arithmetic:
 
 - operators, numbers, and the kernel's own functions (`sin`, `where`, `iterate`, ...);
+- the [neighbours](#neighbours-stencils) of the block's parameters. A `boundary:`, the
+  call's or an access's, has to be a Symbol written in its place;
 - a local that is assigned exactly once in its scope, as a number written out
   (`cutoff = 0.25`). Which variable a name means is as Ruby has it: a parameter named
   `cutoff` is another variable, and is not followed;
@@ -779,7 +898,7 @@ app.rb:79: GPU.kernel { |x| x * third }
 ```
 
 So is a call whose arguments are not written out: `GPU.kernel(**opts) { }`,
-`GPU.kernel(reduce: how) { }`.
+`GPU.kernel(reduce: how) { }`, `a.map(boundary: mode) { }`.
 
 Each block is traced by itself, in a run of its own, with only the numbers and methods
 it reads put before it. A block that cannot be traced after all is reported in the same
@@ -936,7 +1055,7 @@ the package `gpu_kernel`, and `require "gpu_kernel"` loads [`gpu_kernel.rb`](gpu
 the binding for Spinel. It declares the core's functions with `ffi_func`, in
 `GPU::KNative`, and defines over them what the binding for mruby defines in C:
 `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`,
-`.max_storage_buffers`, and the other class methods, `GPU::Kernel#call`, `#axis`,
+`.max_storage_buffers`, and the other class methods, `GPU::Kernel#call`, `#axis`, `#ndim`,
 `#outputs`, `#out_dtypes`, `GPU::Fused#call`, `#signature` and `#signature_for`, and
 `GPU::RawKernel` (`.compile`, `#glsl`, `#buffers`, `#push_constants`, `#precompiled?`,
 `#_call`), with the same checks and the same messages. Then it loads `mrblib/gpu_kernel.rb`,
@@ -962,8 +1081,8 @@ What each form has:
 
 | | mruby | Spinel |
 |---|---|---|
-| `GPU.kernel` (1+ inputs, 1+ outputs, `axis:`), `GPU.fuse` (1+ outputs), `GPU.raw_kernel` / `GPU::RawKernel`, `map`, `map2`, `sum` (with or without `axis:`), `dot`, `GPU.kernel_source`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
-| `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`, `.max_storage_buffers`, `#call`, `#axis`, `#outputs`, `#out_dtypes`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
+| `GPU.kernel` (1+ inputs, 1+ outputs, `axis:`), `GPU.fuse` (1+ outputs), `GPU.raw_kernel` / `GPU::RawKernel`, `map`, `map2`, `sum` (with or without `axis:`), `dot`, `GPU.kernel_source`, `boundary:` and `cval:`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
+| `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`, `.max_storage_buffers`, `#call`, `#axis`, `#ndim`, `#outputs`, `#out_dtypes`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
 | A table of kernels compiled when the program is built | `GPU_KERNEL_PRECOMPILE`, or `GPU_KERNEL_TABLE` ([above](#compiling-kernels-when-the-program-is-built)) | The table's C in the application's own package (below) |
 | The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, source)`, `#handle` |
 

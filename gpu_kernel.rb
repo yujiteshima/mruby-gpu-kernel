@@ -36,7 +36,7 @@ module GPU
   # array's is the runtime's gpu_core_buffer *.
   module KNative
     # The version of gpu_kernel_core.h that this file was written against.
-    ffi_const :GPU_KN_API_VERSION, 1    # (0 << 16) | 1
+    ffi_const :GPU_KN_API_VERSION, 2    # (0 << 16) | 2
     ffi_func :gpu_kn_api_version, [], :long
     ffi_func :gpu_kn_check_core,  [], :long
 
@@ -64,6 +64,8 @@ module GPU
     ffi_func :gpu_kn_reduce,              [:ptr], :long
     ffi_func :gpu_kn_has_axis,            [:ptr], :long
     ffi_func :gpu_kn_axis,                [:ptr], :int64
+    ffi_func :gpu_kn_ndim,                [:ptr], :long
+    ffi_func :gpu_kn_set_ndim,            [:ptr, :int64], :long
     ffi_func :gpu_kn_raw,                 [:ptr], :long
     ffi_func :gpu_kn_out_dtype,           [:ptr], :long
     ffi_func :gpu_kn_out_dtype_at,        [:ptr, :long], :long
@@ -290,6 +292,18 @@ module GPU
       k = handle
       return GPU::KNative.gpu_kn_axis(k) if GPU::KNative.gpu_kn_has_axis(k) != 0
       nil
+    end
+
+    # kernel.ndim -> Integer, the dimensions its arrays have when the block
+    # reads neighbours (x.at(-1, 0)), or nil when they may have any number.
+    def ndim
+      n = GPU::KNative.gpu_kn_ndim(handle)
+      n == 0 ? nil : n
+    end
+
+    # kernel.ndim = n, for GPU.kernel_for: the core refuses other arrays then.
+    def ndim=(n)
+      GPU.raise_last if GPU::KNative.gpu_kn_set_ndim(handle, n) != 0
     end
 
     # kernel.outputs -> Integer (number of output arrays).

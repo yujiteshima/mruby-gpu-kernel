@@ -188,6 +188,21 @@ static mrb_value kernel_axis(mrb_state *mrb, mrb_value self) {
   return gpu_kn_has_axis(k) ? mrb_int_value(mrb, (mrb_int)gpu_kn_axis(k)) : mrb_nil_value();
 }
 
+/* kernel.ndim -> Integer, the dimensions its arrays have when the block reads
+ * neighbours (x.at(-1, 0)), or nil when they may have any number. */
+static mrb_value kernel_ndim(mrb_state *mrb, mrb_value self) {
+  const long ndim = gpu_kn_ndim(kernel_get(mrb, self));
+  return ndim ? mrb_int_value(mrb, (mrb_int)ndim) : mrb_nil_value();
+}
+
+/* kernel.ndim = n, for GPU.kernel_for: the core refuses other arrays then. */
+static mrb_value kernel_set_ndim(mrb_state *mrb, mrb_value self) {
+  mrb_int ndim;
+  mrb_get_args(mrb, "i", &ndim);
+  if (gpu_kn_set_ndim(kernel_get(mrb, self), ndim) != 0) gpu_mrb_raise_last(mrb);
+  return mrb_int_value(mrb, ndim);
+}
+
 /* GPU::Kernel.compile_fused_ex(glsl_source, arrays, words, out_dtypes) ->
  * GPU::Kernel, for multi-output GPU::Fused#specialize. */
 static mrb_value kernel_s_compile_fused_ex(mrb_state *mrb, mrb_value self) {
@@ -802,6 +817,8 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, kernel, "compile_axis_ex", kernel_s_compile_axis_ex, MRB_ARGS_ARG(4, 1));
   mrb_define_method(mrb, kernel, "call", kernel_call, MRB_ARGS_ANY());
   mrb_define_method(mrb, kernel, "axis", kernel_axis, MRB_ARGS_NONE());
+  mrb_define_method(mrb, kernel, "ndim", kernel_ndim, MRB_ARGS_NONE());
+  mrb_define_method(mrb, kernel, "ndim=", kernel_set_ndim, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, kernel, "outputs", kernel_outputs, MRB_ARGS_NONE());
   mrb_define_method(mrb, kernel, "out_dtypes", kernel_out_dtypes, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "compile_fused", kernel_s_compile_fused, MRB_ARGS_ARG(3, 1));

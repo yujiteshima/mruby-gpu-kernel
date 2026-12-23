@@ -53,7 +53,7 @@ extern "C" {
  *
  * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
 #define GPU_KN_API_VERSION_MAJOR 0
-#define GPU_KN_API_VERSION_MINOR 1
+#define GPU_KN_API_VERSION_MINOR 2   /* 0.2: gpu_kn_set_ndim(), gpu_kn_ndim() */
 #define GPU_KN_API_VERSION ((GPU_KN_API_VERSION_MAJOR << 16) | GPU_KN_API_VERSION_MINOR)
 
 long gpu_kn_api_version(void);
@@ -181,6 +181,7 @@ long gpu_kn_outputs(const gpu_kernel *k);       /* output arrays (1 for reduce, 
 long gpu_kn_reduce(const gpu_kernel *k);        /* a GPU_KN_REDUCE_ code */
 long gpu_kn_has_axis(const gpu_kernel *k);      /* 1 for an axis reduction */
 int64_t gpu_kn_axis(const gpu_kernel *k);       /* axis when gpu_kn_has_axis(k) is 1, else 0 */
+long gpu_kn_ndim(const gpu_kernel *k);          /* gpu_kn_set_ndim()'s, 0 for any */
 long gpu_kn_fused(const gpu_kernel *k);         /* 1 for a kernel of GPU.fuse */
 long gpu_kn_raw(const gpu_kernel *k);           /* 1 for a kernel of GPU::RawKernel */
 long gpu_kn_in_dtype(const gpu_kernel *k, long i);   /* input i (not for GPU.fuse / GPU::RawKernel) */
@@ -189,6 +190,17 @@ long gpu_kn_out_dtype_at(const gpu_kernel *k, long i); /* output i (not for GPU:
 long gpu_kn_words(const gpu_kernel *k);         /* 32-bit words of push constants */
 long gpu_kn_push_constant_size(const gpu_kernel *k); /* bytes of push constants */
 long gpu_kn_precompiled(const gpu_kernel *k);   /* 1 when its SPIR-V came from the table */
+
+/* The dimensions of the arrays that a kernel of GPU.kernel, map, map2 or sum
+ * takes: 1 to GPU_CORE_MAX_DIMS, or 0 for any, which is what a new kernel
+ * has. A block that reads neighbours (x.at(-1, 0), x[row - 1, col]) names
+ * them by one offset for each dimension, and its shader finds them in arrays
+ * of that many dimensions only, so the binding sets the number once the
+ * kernel is compiled. gpu_kn_check_arrays() and gpu_kn_call_check_arrays()
+ * then fail with GPU_CORE_SHAPE for other arrays. A kernel of GPU.fuse has
+ * its rank in the signature. GPU_CORE_ARGUMENT for a number out of range or
+ * a kernel that takes none. 0 or -1. */
+long gpu_kn_set_ndim(gpu_kernel *k, int64_t ndim);
 
 /* ---- GPU::Kernel#call ----
  *
@@ -203,7 +215,8 @@ long gpu_kn_precompiled(const gpu_kernel *k);   /* 1 when its SPIR-V came from t
 long gpu_kn_check_call(const gpu_kernel *k, int64_t argc);
 
 /* GPU_CORE_SHAPE when two arrays have two shapes (GPU.fuse broadcasts;
- * this does not). Then 0 when the kernel reads the arrays as their dtypes,
+ * this does not), or not the kernel's number of dimensions
+ * (gpu_kn_set_ndim()). Then 0 when the kernel reads the arrays as their dtypes,
  * and 1 when the binding needs a variant for them, of the dtypes
  * gpu_core_buffer_dtype() gives. -1 on failure. */
 long gpu_kn_check_arrays(const gpu_kernel *k, const gpu_core_buffer *a, const gpu_core_buffer *b);
