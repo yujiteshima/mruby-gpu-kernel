@@ -40,8 +40,8 @@ check() { label=$1; status=$2; shift 2; if [ "$status" -eq 0 ]; then ok "$label"
 # are compared whole (gpu_core_pipeline_create has "pipe" in it), without what
 # the system adds to them: the underscore before each name of a Mach-O object,
 # and a symbol version (pipe@GLIBC_2.2.5) or variant (fopen$...).
-starts='posix_spawn[a-z_]*|v?fork|exec[lv][a-zA-Z]*|system|popen|wait|waitpid|waitid|wait[34]|pipe2?|environ|NSGetEnviron'
-writes='mkdtemp|mkstemps?|tmpfile|tmpnam|fopen|open|fwrite|remove|unlink|getpid'
+starts='posix_spawn[a-z0-9_]*|v?fork|exec[lv][a-zA-Z]*|system|popen|wait|waitpid|waitid|wait[34]|pipe2?|environ|NSGetEnviron'
+writes='mkdtemp|mkstemps?(64)?|tmpfile(64)?|tmpnam|fopen(64)?|open(64)?(_2)?|fwrite|remove|unlink|getpid'
 starters() {
   nm -u "$1" > "$out/nm" 2> "$out/nm.err" || { echo "nm -u failed: $(cat "$out/nm.err")"; return; }
   awk 'NF { print $NF }' "$out/nm" | sed -e 's/^_*//' -e 's/[@$].*//' | grep -Ex "$starts|$writes" | sort -u
@@ -58,8 +58,8 @@ compile() {
 compile "$out/standard.o" gpu_kernel_core.c -Wextra
 check "the standard build of gpu_kernel_core.c compiles with $cc -Wall -Wextra -Werror" $? "$out/cc.err"
 starters "$out/standard.o" > "$out/standard.names"
-[ "$(grep -cx -e posix_spawnp -e waitpid -e pipe -e environ "$out/standard.names")" = 4 ]
-check "the standard build refers to posix_spawnp, waitpid, pipe and environ" $? "$out/standard.names"
+[ "$(grep -cx -e posix_spawnp -e posix_spawn_file_actions_adddup2 -e waitpid -e pipe -e environ "$out/standard.names")" = 5 ]
+check "the standard build refers to posix_spawnp, posix_spawn_file_actions_adddup2, waitpid, pipe and environ" $? "$out/standard.names"
 
 compile "$out/zero.o" gpu_kernel_core.c -DGPU_KERNEL_AOT_ONLY=0 -Wextra && cmp "$out/standard.o" "$out/zero.o" > "$out/cc.err" 2>&1
 check "-DGPU_KERNEL_AOT_ONLY=0 gives the same object as no option" $? "$out/cc.err"
