@@ -52,6 +52,29 @@ compiler in reach.
   prints the same bytes from the same program: one table, in both forms. CI's
   kernel jobs build it so.
 
+### Without the run-time compile
+
+`hits_test.rb` is also the test of a build with `GPU_KERNEL_AOT_ONLY=1`
+(README.md, "A build without the run-time compile"). It then prints
+`test/hits_test.rb.aot_only.expected`: the same kernels and results, and for
+the kernels at the end, which are not in the table, an error that names the
+option, in each of the four modes. `spin test` compares with `.expected`
+alone, so build the program as one of `bin/`, and compare it yourself:
+
+```sh
+cd table
+mkdir -p bin && cp test/hits_test.rb bin/
+spin clean                                             # see below
+CC='cc -DGPU_KERNEL_AOT_ONLY=1' spin build hits_test
+env PATH=/nonexistent build/bin/hits_test | diff test/hits_test.rb.aot_only.expected -
+```
+
+spin keeps the objects of each `CC` apart, but takes a program that is newer
+than its sources as up to date, whatever `CC` was: without `spin clean`, a
+program that was built before stays as it was. On stderr is one line, of the
+`:warn` mode. CI runs this in the spin jobs, and mruby built with the option
+and the same table prints the same bytes in the kernel jobs.
+
 ## Running them
 
 Build Spinel at the commit that CI uses (`SPINEL_COMMIT` in

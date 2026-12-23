@@ -53,7 +53,8 @@ extern "C" {
  *
  * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
 #define GPU_KN_API_VERSION_MAJOR 0
-#define GPU_KN_API_VERSION_MINOR 2   /* 0.2: gpu_kn_set_ndim(), gpu_kn_ndim() */
+#define GPU_KN_API_VERSION_MINOR 3   /* 0.3: gpu_kn_aot_only()
+                                      * 0.2: gpu_kn_set_ndim(), gpu_kn_ndim() */
 #define GPU_KN_API_VERSION ((GPU_KN_API_VERSION_MAJOR << 16) | GPU_KN_API_VERSION_MINOR)
 
 long gpu_kn_api_version(void);
@@ -99,12 +100,13 @@ long gpu_kn_buffer_dtype(const gpu_core_buffer *buf);
  * The SPIR-V comes from the table of kernels compiled when the program was
  * built (gpu_kernel_aot.h) when the source is in it. Otherwise
  * glslangValidator compiles it now, unless the table's mode is strict
- * (gpu_kn_aot_mode). Starts the device.
+ * (gpu_kn_aot_mode) or this core has no run-time compile (gpu_kn_aot_only).
+ * Starts the device.
  *
  * NULL on failure: GPU_CORE_ARGUMENT for codes that are wrong, the
  * device's kind when it cannot start, GPU_CORE_COMPILE for GLSL that does
- * not compile (gpu_kn_compile_message() then has the whole message), and
- * the kind of the pipeline's failure otherwise. */
+ * not compile or is not compiled now (gpu_kn_compile_message() then has the
+ * whole message), and the kind of the pipeline's failure otherwise. */
 gpu_kernel *gpu_kn_compile(const char *glsl, size_t glsl_size, int64_t inputs, int64_t reduce,
                            int64_t in_dtypes, int64_t out_dtype, int64_t shape);
 
@@ -121,13 +123,14 @@ gpu_kernel *gpu_kn_compile_fused(const char *glsl, size_t glsl_size, int64_t arr
  * code, and glslangValidator compiles untrusted GLSL.
  *
  * Uses the AOT table when the exact GLSL is in it; otherwise
- * glslangValidator compiles it now, unless GPU_KERNEL_AOT=strict. Starts the
- * device.
+ * glslangValidator compiles it now, unless GPU_KERNEL_AOT=strict or this core
+ * has no run-time compile (gpu_kn_aot_only). Starts the device.
  *
  * NULL on failure: GPU_CORE_ARGUMENT for counts/sizes that are out of range
  * or not aligned, the device's kind when it cannot start, GPU_CORE_COMPILE
- * for GLSL that does not compile (gpu_kn_compile_message() then has the
- * whole message), and the kind of the pipeline's failure otherwise. */
+ * for GLSL that does not compile or is not compiled now
+ * (gpu_kn_compile_message() then has the whole message), and the kind of the
+ * pipeline's failure otherwise. */
 gpu_kernel *gpu_kn_compile_raw(const char *glsl, size_t glsl_size, int64_t buffers,
                                int64_t push_constant_size);
 
@@ -385,10 +388,21 @@ int64_t gpu_kn_aot_count(void);
 /* 1 when the table holds this GLSL, whatever the mode is, else 0. */
 long gpu_kn_aot_has(const char *glsl, size_t glsl_size);
 
-/* Kernels made from the table, and kernels that glslangValidator was asked
- * for, since the program started. */
+/* Kernels made from the table, and kernels that were not, since the program
+ * started: glslangValidator was asked for those, or they were refused (the
+ * strict mode, or gpu_kn_aot_only()). */
 int64_t gpu_kn_aot_hits(void);
 int64_t gpu_kn_aot_misses(void);
+
+/* 1 when this core was compiled with GPU_KERNEL_AOT_ONLY=1, else 0.
+ *
+ * Such a core has no run-time compile, and refers to nothing that starts a
+ * process (posix_spawnp, waitpid, pipe, environ): iOS and other sandboxes do
+ * not let a program do that. A kernel comes from the table or not at all. One
+ * that does not fails with GPU_CORE_COMPILE, in every mode, and is counted as
+ * a miss; the message says that this build has no run-time compile, and what
+ * to do. The modes otherwise mean what gpu_kernel_aot.h says. */
+long gpu_kn_aot_only(void);
 
 /* The mode (GPU_KERNEL_AOT_AUTO ...), and its name: "auto", "warn",
  * "strict" or "off". */

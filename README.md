@@ -674,7 +674,8 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
   objects are not cached globally and release their pipeline handle when garbage-collected.
 - If the exact GLSL appears in the AOT table it is loaded from there; otherwise
   `glslangValidator` compiles it at run time (unless `GPU_KERNEL_AOT=strict`, which raises
-  `GPU::CompileError`).
+  `GPU::CompileError`, as does
+  [a build without the run-time compile](#a-build-without-the-run-time-compile)).
 
 ### Two rules
 
@@ -707,7 +708,8 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
 - **Runtime `glslangValidator`.** Any kernel not present in the AOT table requires
   `glslangValidator` on `PATH` (or via `GLSLANG=`) at run time. Programs whose kernels
   are all [compiled when the program is built](#compiling-kernels-when-the-program-is-built)
-  do not need it on the device (`GPU_KERNEL_AOT=strict` refuses runtime compilation).
+  do not need it on the device (`GPU_KERNEL_AOT=strict` refuses runtime compilation, and
+  [`GPU_KERNEL_AOT_ONLY=1`](#a-build-without-the-run-time-compile) builds the gem without it).
 - **Float32 literals and reductions.** Float literals in traced shaders are rounded to
   float32 and printed by the core (whole numbers below `1e15` are printed whole; other
   finite values use the shortest decimal that round-trips back to that float32; infinity
@@ -751,7 +753,8 @@ low-pass filter to a 256×256 crop of a camera frame. From `mruby-gpu-kernel`, i
   `posix_spawnp`) whenever a new kernel is not in the AOT table.
   A program whose kernels were
   [compiled when it was built](#compiling-kernels-when-the-program-is-built) does not
-  need it on the device.
+  need it on the device. Where a program must not start another one, as on iOS, build
+  the gem [without the run-time compile](#a-build-without-the-run-time-compile).
 
 The only link dependency is the Vulkan loader (`-lvulkan`).
 
@@ -943,7 +946,70 @@ GPU::Kernel.aot_hits               # kernels made from the table so far
 GPU::Kernel.aot_misses             # kernels that were not in it
 GPU::Kernel.aot_mode               # :auto, :warn, :strict or :off
 GPU::Kernel.aot_mode = :strict
+GPU::Kernel.aot_only?              # whether the build has no run-time compile (below)
 ```
+
+### A build without the run-time compile
+
+iOS does not let an app start a process, and neither do many sandboxes and small devices.
+The run-time compile is then code that can only fail. `GPU_KERNEL_AOT_ONLY=1` leaves it
+out when the gem is built:
+
+```sh
+GPU_KERNEL_AOT_ONLY=1 GPU_KERNEL_PRECOMPILE=/path/to/app/main.rb \
+  MRUBY_CONFIG=/path/to/build_config.rb rake
+```
+
+This gem then refers to no `posix_spawnp`, `waitpid`, `pipe` or `environ`, writes no
+temporary file, and never runs `glslangValidator`, even where it is installed. The core also
+compiles for tvOS, whose SDK marks `posix_spawnp` as unavailable. Only the build machine
+needs `glslangValidator`, to make the table. The option is about this gem alone: mruby-io,
+for one, which is in mruby's default gembox, starts processes in its `IO.popen`.
+
+A kernel that is in the table works as in any other build. One that is not raises
+`GPU::CompileError`, whatever the mode is, and counts in `GPU::Kernel.aot_misses`:
+
+| `GPU_KERNEL_AOT=` | A kernel that is not in the table, with `GPU_KERNEL_AOT_ONLY=1` |
+|---|---|
+| (not set), `auto`, `strict` | raises `GPU::CompileError` |
+| `warn` | raises `GPU::CompileError`, and a line on stderr says so |
+| `off` | — the table is not used at all; every kernel raises `GPU::CompileError` |
+
+```
+app.rb:79:in compile: this kernel (GPU.kernel, 397 bytes of GLSL) is not among the 21 compiled when the program was built, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or GPU_KERNEL_TABLE; see the README) (GPU::CompileError)
+```
+
+`GPU::Kernel.aot_only?` is `true` in such a build and `false` in any other.
+
+Any value but an empty one and `0` turns the option on, for every build of the
+`build_config.rb`. In a cross build, give it to the device's build alone. The host build's
+mruby then traces the kernels, and still compiles at run time while you develop:
+
+```ruby
+MRuby::CrossBuild.new('ios') do |conf|
+  # ... the toolchain, and the other gems
+  conf.gem '/path/to/mruby-gpu-kernel' do |g|
+    g.precompile '/path/to/app/main.rb'
+    g.cc.flags << '-DGPU_KERNEL_AOT_ONLY=1'
+  end
+end
+```
+
+**Read [what the build prints](#what-the-build-prints) before you ship such a build.** A
+kernel that the report leaves to the run-time compile raises on the device. The build step
+compiles none of these yet, so they always raise:
+
+- a block with several outputs, `[x + y, x - y]`;
+- a reduction with `axis:`. The report does not name `a.sum(axis: 0) { }`;
+- the GLSL of a `GPU::RawKernel`. The report does not name it either.
+
+To find such kernels before the device does, run the program on the development machine
+with `GPU_KERNEL_AOT=strict`, and an mruby whose table was made from the same programs: it
+refuses the same ones.
+
+A program in C that links the core without mruby's `rake` compiles `src/core/*.c` with
+`-DGPU_KERNEL_AOT_ONLY=1`; `gpu_kn_aot_only()` is then 1. For Spinel, see
+[The Spinel form](#the-spinel-form).
 
 ### When the device builds its own mruby
 
@@ -977,7 +1043,7 @@ asks for a tracer that is configured as the device's is.
 
 The table belongs to one version of this gem: when the gem changes the GLSL it prints,
 the table's kernels are no longer found, and they are compiled at run time again (or
-refused, under `strict`). A build with `GPU_KERNEL_PRECOMPILE` makes the table again
+refused, under `strict` and in a build without the run-time compile). A build with `GPU_KERNEL_PRECOMPILE` makes the table again
 whenever the programs, the gem, or one of `GPU_KERNEL_DTYPES`, `GLSLANG`,
 `GPU_KERNEL_TRACER` and `GPU_KERNEL_RUBY` change.
 
@@ -1047,6 +1113,17 @@ test/aot/run.sh /path/to/mruby/build/host/bin/mruby    # ALL TESTS PASSED
 `test/aot/damaged.sh` is the test of a damaged table; `test/aot/damage.rb` makes one
 from a table file, for `GPU_KERNEL_TABLE`.
 
+`test/aot/aot_only.sh` is the test of a build without the run-time compile. Without an
+argument it compiles the core with `$CC` and looks at what the objects refer to. With an
+mruby that was built with `GPU_KERNEL_AOT_ONLY=1` and `GPU_KERNEL_PRECOMPILE` naming
+`test/aot/program.rb` and `test/aot/aot_only.rb`, it also runs the two programs, with no
+`PATH`:
+
+```sh
+test/aot/aot_only.sh                                        # the core alone
+test/aot/aot_only.sh /path/to/mruby/build/host/bin/mruby    # ALL TESTS PASSED
+```
+
 ## The Spinel form
 
 [Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one
@@ -1082,8 +1159,9 @@ What each form has:
 | | mruby | Spinel |
 |---|---|---|
 | `GPU.kernel` (1+ inputs, 1+ outputs, `axis:`), `GPU.fuse` (1+ outputs), `GPU.raw_kernel` / `GPU::RawKernel`, `map`, `map2`, `sum` (with or without `axis:`), `dot`, `GPU.kernel_source`, `boundary:` and `cval:`, the block's vocabulary | Yes | Yes: the same GLSL, results, errors and messages, but for one message (below) |
-| `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`, `.max_storage_buffers`, `#call`, `#axis`, `#ndim`, `#outputs`, `#out_dtypes`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses` | Yes | Yes |
+| `GPU::Kernel.compile`, `.compile_ex`, `.compile_axis_ex`, `.compile_fused_ex`, `.max_storage_buffers`, `#call`, `#axis`, `#ndim`, `#outputs`, `#out_dtypes`, `#precompiled?`; `GPU::Kernel.precompiled`, `.precompiled?`, `.aot_mode`, `.aot_hits`, `.aot_misses`, `.aot_only?` | Yes | Yes |
 | A table of kernels compiled when the program is built | `GPU_KERNEL_PRECOMPILE`, or `GPU_KERNEL_TABLE` ([above](#compiling-kernels-when-the-program-is-built)) | The table's C in the application's own package (below) |
+| [A build without the run-time compile](#a-build-without-the-run-time-compile) | `GPU_KERNEL_AOT_ONLY=1` | `CC='cc -DGPU_KERNEL_AOT_ONLY=1'` (below) |
 | The core's kernels as handles | No | `GPU::KNative`, `GPU::Kernel.wrap(klass, handle, source)`, `#handle` |
 
 Both forms print the same GLSL for a block, to the byte, because the float literals come
@@ -1101,6 +1179,18 @@ The table's definitions are strong and win over the core's weak default, which a
 without a table links instead: it compiles each kernel when it is first used, as in
 mruby. [test/spinel/table](test/spinel/README.md#an-application-with-a-table) is such an
 application, and mruby built with its table file prints what it prints.
+
+An application with a table can leave out the run-time compile, as
+[above](#a-build-without-the-run-time-compile). spin compiles the C of the packages with
+`CC`, so that is where the option goes:
+
+```sh
+spin clean                                         # or spin keeps a program it built without it
+CC='cc -DGPU_KERNEL_AOT_ONLY=1' spin build
+```
+
+`spin clean` matters: spin does not build a program again when only `CC` changes. The
+option is about this gem's core; Spinel's own runtime has code that starts processes too.
 
 Three things to know:
 

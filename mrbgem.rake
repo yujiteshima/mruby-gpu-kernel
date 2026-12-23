@@ -41,5 +41,21 @@ MRuby::Gem::Specification.new('mruby-gpu-kernel') do |spec|
   #
   # See "Compiling kernels when the program is built" in the README.
   load File.join(spec.dir, 'tools', 'aot', 'mrbgem.rb')
+
+  # GPU_KERNEL_AOT_ONLY=1 leaves the run-time compile out of the core, for a
+  # program that must not start another one (iOS, a sandbox, a small device):
+  # the core then refers to no posix_spawnp, waitpid, pipe or environ, and a
+  # kernel that is not in the table raises GPU::CompileError. Every value but
+  # an empty one and 0 is on. The variable is for all the builds of a
+  # build_config.rb; for one of them, that build says
+  #
+  #   conf.gem '...mruby-gpu-kernel' do |g|
+  #     g.cc.flags << '-DGPU_KERNEL_AOT_ONLY=1'
+  #   end
+  #
+  # See "A build without the run-time compile" in the README.
+  aot_only = GPUKernelAOTBuild.env('GPU_KERNEL_AOT_ONLY')
+  spec.cc.flags << '-DGPU_KERNEL_AOT_ONLY=1' if aot_only && aot_only.strip != '0'
+
   GPUKernelAOTBuild.setup(spec)
 end

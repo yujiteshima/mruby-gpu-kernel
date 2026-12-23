@@ -1027,6 +1027,10 @@ assert_raise_with("signature_for checks the number of arguments", ArgumentError,
   sig2.signature_for(["f", [3]])
 end
 
+# This is the test of a build that compiles kernels when the program runs. One
+# that does not (GPU_KERNEL_AOT_ONLY=1) has its own, test/aot/aot_only.sh.
+assert_true("aot_only? is false", GPU::Kernel.aot_only? == false, GPU::Kernel.aot_only?.inspect)
+
 # The mode: what happens to a kernel that is not in the table.
 aot_mode = GPU::Kernel.aot_mode
 assert_true("aot_mode is one of the four modes", [:auto, :warn, :strict, :off].include?(aot_mode),

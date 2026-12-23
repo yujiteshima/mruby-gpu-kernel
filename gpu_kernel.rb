@@ -36,7 +36,7 @@ module GPU
   # array's is the runtime's gpu_core_buffer *.
   module KNative
     # The version of gpu_kernel_core.h that this file was written against.
-    ffi_const :GPU_KN_API_VERSION, 2    # (0 << 16) | 2
+    ffi_const :GPU_KN_API_VERSION, 3    # (0 << 16) | 3
     ffi_func :gpu_kn_api_version, [], :long
     ffi_func :gpu_kn_check_core,  [], :long
 
@@ -115,6 +115,7 @@ module GPU
     ffi_func :gpu_kn_aot_has,         [:str, :size_t], :long
     ffi_func :gpu_kn_aot_hits,        [], :int64
     ffi_func :gpu_kn_aot_misses,      [], :int64
+    ffi_func :gpu_kn_aot_only,        [], :long
     ffi_func :gpu_kn_aot_mode,        [], :long
     ffi_func :gpu_kn_aot_set_mode,    [:str], :long
     ffi_func :gpu_kn_aot_bad_setting, [], :str
@@ -497,13 +498,21 @@ module GPU
     end
 
     # GPU::Kernel.aot_hits and .aot_misses -> kernels made from the table, and
-    # kernels that glslangValidator was asked for, since the program started.
+    # kernels that glslangValidator was asked for or that were refused, since
+    # the program started.
     def self.aot_hits
       GPU::KNative.gpu_kn_aot_hits
     end
 
     def self.aot_misses
       GPU::KNative.gpu_kn_aot_misses
+    end
+
+    # GPU::Kernel.aot_only? -> true when the core was compiled with
+    # GPU_KERNEL_AOT_ONLY=1, which leaves out the run-time compile: a kernel
+    # comes from the table, or it raises GPU::CompileError.
+    def self.aot_only?
+      GPU::KNative.gpu_kn_aot_only != 0
     end
 
     # GPU::Kernel.aot_mode -> :auto, :warn, :strict or :off: what happens to a

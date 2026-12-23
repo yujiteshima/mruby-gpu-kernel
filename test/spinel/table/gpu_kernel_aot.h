@@ -4,7 +4,8 @@
  * run time the source is compiled to SPIR-V by glslangValidator. The build
  * step (tools/aot, run by mrbgem.rake) does that when the program is built
  * instead, and writes the result as a table in C. A program that is linked
- * with the table needs no glslang on the device.
+ * with the table needs no glslang on the device, and with
+ * GPU_KERNEL_AOT_ONLY=1 the core is compiled without the code that runs it.
  *
  * This header and gpu_kernel_aot.c are part of the core (gpu_kernel_core.h):
  * plain C, no mruby header, no Vulkan header. They are the same for the
@@ -60,7 +61,13 @@ typedef struct gpu_kernel_aot_entry {
 extern const gpu_kernel_aot_entry gpu_kernel_aot_table[];
 extern const size_t gpu_kernel_aot_table_size;   /* the number of records */
 
-/* ---- What happens when a kernel is not in the table ---- */
+/* ---- What happens when a kernel is not in the table ----
+ *
+ * A core compiled with GPU_KERNEL_AOT_ONLY=1 (gpu_kn_aot_only() in
+ * gpu_kernel_core.h) cannot compile a kernel now. The modes are the same
+ * there, but where one says "compile", the caller reports an error: so a
+ * kernel that is not in the table is an error in every mode, WARN also says
+ * so on stderr, and OFF, which does not use the table, refuses every kernel. */
 
 typedef enum gpu_kernel_aot_mode {
   GPU_KERNEL_AOT_AUTO = 0,   /* compile it now, by glslangValidator; say nothing */

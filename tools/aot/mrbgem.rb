@@ -47,15 +47,24 @@ module GPUKernelAOTBuild
     Rake::FileTask.define_task object => [state[:empty], header, choice] do |t|
       spec.cc.run t.name, state[:source], [], [core]
     end
-    Rake::FileTask.define_task choice => "gpu_kernel_aot_choice:#{spec.build.name}"
-    Rake::Task.define_task "gpu_kernel_aot_choice:#{spec.build.name}" do |t|
-      def t.timestamp; Time.at(0) end
-      unless File.exist?(choice) && File.read(choice) == state[:source]
-        FileUtils.mkdir_p dir
-        File.write(choice, state[:source])
-      end
-    end
+    written(choice, "gpu_kernel_aot_choice:#{spec.build.name}") { state[:source] }
     spec.objs << object
+
+    # The core's object, with the run-time compile or without it
+    # (GPU_KERNEL_AOT_ONLY). mruby makes an object again when its source, a
+    # header, mrbgem.rake or the build_config.rb changes, and a variable is
+    # none of them: a build directory would keep the object of the build
+    # before, which starts processes. So this object also depends on what the
+    # compiler is told about GPU_KERNEL_AOT_ONLY, wherever that is said.
+    only = "#{dir}/core.aot_only"
+    source = "#{core}/gpu_kernel_core.c"
+    Rake::FileTask.define_task spec.objfile("#{spec.build_dir}/src/core/gpu_kernel_core") =>
+                               [source, *Dir["#{core}/*.h"], "#{spec.dir}/mrbgem.rake", MRUBY_CONFIG, only] do |t|
+      spec.cc.run t.name, source
+    end
+    written(only, "gpu_kernel_aot_only:#{spec.build.name}") do
+      "#{spec.cc.command} #{spec.cc.all_flags}".scan(/\S*GPU_KERNEL_AOT_ONLY\S*/).join(' ')
+    end
 
     # The empty table again, under a name of its own, for the tracer.
     state[:empty_object] = spec.objfile("#{dir}/table_empty")
@@ -84,6 +93,21 @@ module GPUKernelAOTBuild
     end
     precompile(state, programs.split(File::PATH_SEPARATOR)) if programs
     given(state, table) if table
+  end
+
+  # A file that holds the block's text, for what has to be made again when the
+  # text is another one: the file is written only then. `task` asks for the
+  # text in every build, after the whole build_config.rb was read.
+  def written(file, task)
+    Rake::FileTask.define_task file => task
+    Rake::Task.define_task task do |t|
+      def t.timestamp; Time.at(0) end
+      text = yield
+      unless File.exist?(file) && File.read(file) == text
+        FileUtils.mkdir_p File.dirname(file)
+        File.write(file, text)
+      end
+    end
   end
 
   # Make `source` the gem's table.

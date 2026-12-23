@@ -4,6 +4,8 @@
 [package]
 name = "gpu_kernel"
 version = "0.3.0"
+# The core. An application that must not start glslangValidator compiles it
+# with CC='cc -DGPU_KERNEL_AOT_ONLY=1': spin.toml has no place for a define.
 sources = ["src/core/*.c"]
 exclude = ["src/*.c"]        # the binding for mruby: spin never compiles it
 

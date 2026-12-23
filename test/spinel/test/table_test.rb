@@ -17,6 +17,7 @@ col = f.reshape(256, 1)
 show "kernels in the table", GPU::Kernel.precompiled
 show "the table has the mask", GPU::Kernel.precompiled?(low.glsl(row, col))
 show "mode", GPU::Kernel.aot_mode
+show "aot_only?", GPU::Kernel.aot_only?
 hits = GPU::Kernel.aot_hits
 misses = GPU::Kernel.aot_misses
 mask = low.(row, col)

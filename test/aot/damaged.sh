@@ -6,7 +6,8 @@
 # The mruby must have been built with GPU_KERNEL_TABLE naming a table of
 # test/aot/program.rb that test/aot/damage.rb has damaged. glslangValidator
 # must be on PATH. A damaged record must be reported and passed over, never
-# handed to the driver.
+# handed to the driver. A build with GPU_KERNEL_AOT_ONLY=1 has nothing to
+# compile the kernel with then, and must say so.
 #
 # Ends with ALL TESTS PASSED, or with SOME TESTS FAILED and status 1.
 
@@ -20,6 +21,23 @@ pass=0
 fail=0
 check() { label=$1; status=$2; shift 2; if [ "$status" -eq 0 ]; then pass=$((pass + 1)); echo "PASS $label"; else fail=$((fail + 1)); echo "FAIL $label"; for f in "$@"; do sed 's/^/     | /' "$f"; done; fi; }
 results() { grep -v -e '^kernels in the table' -e '^made from the table' -e '^compiled now' "$1"; }
+finish() {
+  echo
+  echo "$((pass + fail)) tests, $pass passed, $fail failed"
+  if [ "$fail" -gt 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
+  echo "ALL TESTS PASSED"
+  exit 0
+}
+
+if [ "$("$mruby" -e 'puts GPU::Kernel.aot_only?')" = true ]; then
+  for mode in auto warn strict; do
+    GPU_KERNEL_AOT=$mode "$mruby" "$program" > "$out/only.txt" 2> "$out/only.err"
+    [ $? -eq 1 ] && [ "$(grep -c 'the table is damaged' "$out/only.err")" = 1 ] && grep -q 'GPU::CompileError' "$out/only.err" &&
+      grep -q 'the table that holds it is damaged, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1' "$out/only.err"
+    check "without the run-time compile, $mode: the first damaged kernel raises GPU::CompileError, and says why" $? "$out/only.txt" "$out/only.err"
+  done
+  finish
+fi
 
 GPU_KERNEL_AOT=off "$mruby" "$program" > "$out/off.txt" 2> "$out/off.err"
 check "the program runs with the table switched off" $? "$out/off.txt" "$out/off.err"
@@ -40,7 +58,4 @@ GPU_KERNEL_AOT=strict "$mruby" "$program" > "$out/strict.txt" 2> "$out/strict.er
 [ $? -eq 1 ] && grep -q 'the table is damaged' "$out/strict.err" && grep -q 'GPU::CompileError' "$out/strict.err"
 check "strict: a damaged kernel raises GPU::CompileError, and the program does not crash" $? "$out/strict.err"
 
-echo
-echo "$((pass + fail)) tests, $pass passed, $fail failed"
-if [ "$fail" -gt 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
-echo "ALL TESTS PASSED"
+finish
