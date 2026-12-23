@@ -1,0 +1,20 @@
+kernels in the table: 6
+mode: :strict
+ones in the mask: 2061
+its signature: 2:bb
+map: [3, 5, 7, 9]
+map of UInt8: [2, 3, 251, 0]
+GPU.kernel: [3, 8, 17, 30]
+precompiled?: true
+sum: 30
+dot: 50
+kernels from the table: 6
+kernels compiled now: 0
+aot_only?: true
+GPU::Kernel.compile: GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) is not among the 6 compiled when the program was built, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or GPU_KERNEL_TABLE; see the README)
+GPU::RawKernel: GPU::CompileError: this kernel (a kernel, 126 bytes of GLSL) is not among the 6 compiled when the program was built, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or GPU_KERNEL_TABLE; see the README)
+auto, GPU::Kernel.compile: GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) is not among the 6 compiled when the program was built, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or GPU_KERNEL_TABLE; see the README)
+warn, GPU::Kernel.compile: GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) is not among the 6 compiled when the program was built, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or GPU_KERNEL_TABLE; see the README)
+off, GPU::Kernel.compile: GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) was not looked up among the 6 compiled when the program was built, because GPU_KERNEL_AOT=off does not use them, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Set the mode to auto, warn or strict
+off, a kernel of the table: GPU::CompileError: this kernel (GPU.kernel, 469 bytes of GLSL) was not looked up among the 6 compiled when the program was built, because GPU_KERNEL_AOT=off does not use them, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the run-time GLSL compile (glslangValidator). Set the mode to auto, warn or strict
+kernels refused: 6

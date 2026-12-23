@@ -1,6 +1,7 @@
 kernels in the table: 0
 the table has the mask: false
 mode: :auto
+aot_only?: false
 ones in the mask: 2061
 kernels from the table: 0
 kernels compiled now: 1

@@ -183,10 +183,34 @@ jobs:
           [ "$(tail -1 "$report" | cut -d' ' -f1)" -eq "$before" ]
           cp build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_table_*.c "$RUNNER_TEMP/table.c"
 
+      - name: Build without the run-time compile (GPU_KERNEL_AOT_ONLY=1)
+        # For iOS, a sandbox or a small device: the core has no code that
+        # starts glslangValidator, and every kernel comes from the table.
+        # test/aot/aot_only.sh looks at what the gem's objects refer to, and
+        # runs the programs with no PATH, also with GPU_CORE_GC_STRESS=1. The
+        # build directory is the same, so the core's object has to follow the
+        # variable, and to follow it back.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mruby"
+          object=build/host/mrbgems/mruby-gpu-kernel/src/core/gpu_kernel_core.o
+          names() { nm -u "$object" | grep -cwE 'posix_spawnp|waitpid|pipe|environ' || true; }
+          expect() { echo "of posix_spawnp, waitpid, pipe and environ, the core refers to $(names) ($1)"; [ "$(names)" -eq "$1" ]; }
+          expect 4
+          GPU_KERNEL_AOT_ONLY=1 GPU_KERNEL_PRECOMPILE="$PROGRAMS:$GITHUB_WORKSPACE/test/aot/aot_only.rb" \
+            MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          "$GITHUB_WORKSPACE/test/aot/aot_only.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/aot-only.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-only.log"
+          expect 0
+          GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          expect 4
+          [ "$(build/host/bin/mruby -e 'puts GPU::Kernel.aot_only?')" = false ]
+
       - name: Build with a table that was made before, and with a damaged one
         # GPU_KERNEL_TABLE compiles a table file in, with no Prism, no tracing
         # and no glslang. A table whose SPIR-V is damaged must be reported and
-        # passed over: a driver may crash on such bytes.
+        # passed over: a driver may crash on such bytes. Without the run-time
+        # compile there is nothing to pass on to, and the error must say so.
         shell: bash
         run: |
           cd "$RUNNER_TEMP/mruby"
@@ -194,6 +218,10 @@ jobs:
           GPU_KERNEL_TABLE="$RUNNER_TEMP/damaged.c" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
           "$GITHUB_WORKSPACE/test/aot/damaged.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/damaged.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/damaged.log"
+          GPU_KERNEL_AOT_ONLY=1 GPU_KERNEL_TABLE="$RUNNER_TEMP/damaged.c" \
+            MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          "$GITHUB_WORKSPACE/test/aot/damaged.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/damaged-aot-only.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/damaged-aot-only.log"
           GPU_KERNEL_TABLE="$RUNNER_TEMP/table.c" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
           "$GITHUB_WORKSPACE/test/aot/run.sh" build/host/bin/mruby | tee "$RUNNER_TEMP/aot-table.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-table.log"
@@ -203,7 +231,8 @@ jobs:
         # Spinel application, traced by mruby (test/spinel/README.md). Built
         # into mruby with GPU_KERNEL_TABLE, it serves the same program the
         # same way: every kernel from the table under the strict mode, with
-        # no GLSL compiler, and the bytes that Spinel prints.
+        # no GLSL compiler, and the bytes that Spinel prints. The same with
+        # GPU_KERNEL_AOT_ONLY=1, where the program prints other bytes.
         shell: bash
         run: |
           cd "$RUNNER_TEMP/mruby"
@@ -216,9 +245,18 @@ jobs:
             diff -u "$program.expected" "$RUNNER_TEMP/hits.out"
             echo "the Spinel application's program under mruby, with its table${stress:+ and GPU_CORE_GC_STRESS=1}: the same bytes"
           done
+          GPU_KERNEL_AOT_ONLY=1 GPU_KERNEL_TABLE="$GITHUB_WORKSPACE/test/spinel/table/native/gpu_kernel_aot_table.c" \
+            MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          for stress in '' 1; do
+            env PATH= GLSLANG= GPU_CORE_GC_STRESS="$stress" build/host/bin/mruby "$program" > "$RUNNER_TEMP/hits.out"
+            diff -u "$program.aot_only.expected" "$RUNNER_TEMP/hits.out"
+            echo "the same without the run-time compile${stress:+, with GPU_CORE_GC_STRESS=1}: the same bytes"
+          done
 
       - name: A cross build, whose table the host build's mruby makes
-        # The "device" is this machine again, so that its mruby can be run. A
+        # The "device" is this machine again, so that its mruby can be run.
+        # Then the device alone is built without the run-time compile, as an
+        # iOS build is: the flag is in its part of the build_config.rb. A
         # device that holds numbers in another way than the host must be
         # refused: the host's mruby would print other GLSL than the device's.
         shell: bash
@@ -235,7 +273,9 @@ jobs:
             echo "  conf.gembox 'default'"
             echo "  conf.defines << 'MRB_USE_FLOAT32' if ENV['DEVICE_FLOAT32']"
             echo "  conf.gem '$GITHUB_WORKSPACE' do |g|"
-            echo "    g.precompile '$GITHUB_WORKSPACE/test/aot/program.rb', '$GITHUB_WORKSPACE/test/aot/scopes.rb'"
+            echo "    g.precompile '$GITHUB_WORKSPACE/test/aot/program.rb', '$GITHUB_WORKSPACE/test/aot/scopes.rb',"
+            echo "                 '$GITHUB_WORKSPACE/test/aot/aot_only.rb'"
+            echo "    g.cc.flags << '-DGPU_KERNEL_AOT_ONLY=1' if ENV['DEVICE_AOT_ONLY']"
             echo "  end"
             echo "end"
           } > "$RUNNER_TEMP/cross_config.rb"
@@ -243,6 +283,10 @@ jobs:
           grep 'traced by' "$RUNNER_TEMP/cross/device/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt"
           "$GITHUB_WORKSPACE/test/aot/run.sh" "$RUNNER_TEMP/cross/device/bin/mruby" | tee "$RUNNER_TEMP/aot-cross.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-cross.log"
+          DEVICE_AOT_ONLY=1 MRUBY_BUILD_DIR="$RUNNER_TEMP/cross" MRUBY_CONFIG="$RUNNER_TEMP/cross_config.rb" rake -j"$(nproc)"
+          "$GITHUB_WORKSPACE/test/aot/aot_only.sh" "$RUNNER_TEMP/cross/device/bin/mruby" | tee "$RUNNER_TEMP/aot-only-cross.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-only-cross.log"
+          [ "$("$RUNNER_TEMP/cross/host/bin/mruby" -e 'puts GPU::Kernel.aot_only?')" = false ]
           touch "$GITHUB_WORKSPACE/test/aot/scopes.rb"
           if DEVICE_FLOAT32=1 MRUBY_BUILD_DIR="$RUNNER_TEMP/cross" MRUBY_CONFIG="$RUNNER_TEMP/cross_config.rb" \
                rake -j"$(nproc)" > "$RUNNER_TEMP/float32.log" 2>&1; then
@@ -260,7 +304,9 @@ jobs:
   # main branch, and test/core/plan_once.c, which has no mruby either: the
   # core needs nothing from the binding, and a program without a table of
   # kernels links with the core's weak default. The program runs the core's
-  # checks that need no device.
+  # checks that need no device. Then the same with GPU_KERNEL_AOT_ONLY=1, the
+  # core without the run-time compile, whose objects must refer to nothing
+  # that starts a process.
   core:
     name: Build the core alone (${{ matrix.cc }})
     runs-on: ubuntu-24.04
@@ -315,6 +361,26 @@ jobs:
             -lvulkan -lm -o "$RUNNER_TEMP/core-alone"
           echo "linked: the core with the runtime's core and -lvulkan"
           "$RUNNER_TEMP/core-alone"
+
+      - name: The core without the run-time compile (GPU_KERNEL_AOT_ONLY=1)
+        # test/aot/aot_only.sh compiles gpu_kernel_core.c with -Wall -Wextra
+        # -Werror, and fails when nm -u shows posix_spawn*, waitpid, pipe,
+        # environ or the like in an object of the core.
+        shell: bash
+        run: |
+          test/aot/aot_only.sh | tee "$RUNNER_TEMP/aot-only.log"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot-only.log"
+          mkdir -p "$RUNNER_TEMP/core-aot-only"
+          for file in src/core/*.c test/core/plan_once.c; do
+            "$CC" -std=gnu99 -O2 -Wall -Werror -DGPU_KERNEL_AOT_ONLY=1 -Isrc/core -c "$file" \
+              -o "$RUNNER_TEMP/core-aot-only/$(basename "$file" .c).o"
+          done
+          echo "nm -u gpu_kernel_core.o:"
+          nm -u "$RUNNER_TEMP/core-aot-only/gpu_kernel_core.o"
+          "$CC" "$RUNNER_TEMP"/core-aot-only/*.o "$RUNNER_TEMP"/runtime-core/*.o \
+            -lvulkan -lm -o "$RUNNER_TEMP/core-aot-only-alone"
+          "$RUNNER_TEMP/core-aot-only-alone"
+          echo "The core with GPU_KERNEL_AOT_ONLY=1, $CC: no reference to posix_spawn*, waitpid, pipe or environ" >> "$GITHUB_STEP_SUMMARY"
 
   # The binding for Spinel (gpu_kernel.rb), on lavapipe: `spin test` in
   # test/spinel, the programs of both forms and binding_test.rb, and in
@@ -435,3 +501,29 @@ jobs:
           env PATH=/nonexistent GLSLANG=/nonexistent/glslangValidator build/test/hits_test > "$RUNNER_TEMP/hits.out" 2>&1
           diff -u test/hits_test.rb.expected "$RUNNER_TEMP/hits.out"
           echo "the application with a table, without a GLSL compiler: the same bytes"
+
+      - name: The application with a table, without the run-time compile
+        # The same program with GPU_KERNEL_AOT_ONLY=1 in CC, which spin
+        # compiles the packages' C with. It is built in bin/, because spin
+        # test compares with the other .expected (test/spinel/README.md).
+        # The names are looked for in the core's objects, which spin keeps
+        # apart for each CC, and not in the program: Spinel's own runtime has
+        # code that starts processes.
+        shell: bash
+        run: |
+          cd test/spinel/table
+          mkdir -p bin
+          cp test/hits_test.rb bin/
+          CC='cc -DGPU_KERNEL_AOT_ONLY=1' spin build hits_test
+          find "$XDG_CACHE_HOME/spin" -name 'gpu_kernel_core*.o' > "$RUNNER_TEMP/objects"
+          grep AOT_ONLY "$RUNNER_TEMP/objects" > "$RUNNER_TEMP/objects-only"            # fails when there is none
+          grep -v AOT_ONLY "$RUNNER_TEMP/objects" > "$RUNNER_TEMP/objects-standard"
+          names() { xargs nm -u < "$1" | grep -cwE 'posix_spawnp|waitpid|pipe|environ' || true; }
+          echo "names that start processes: $(names "$RUNNER_TEMP/objects-standard") in the standard core, $(names "$RUNNER_TEMP/objects-only") without the run-time compile"
+          [ "$(names "$RUNNER_TEMP/objects-standard")" -gt 0 ]
+          [ "$(names "$RUNNER_TEMP/objects-only")" -eq 0 ]
+          for stress in '' 1; do
+            env PATH=/nonexistent GLSLANG= GPU_CORE_GC_STRESS="$stress" build/bin/hits_test > "$RUNNER_TEMP/hits.out"
+            diff -u test/hits_test.rb.aot_only.expected "$RUNNER_TEMP/hits.out"
+            echo "the application without the run-time compile${stress:+, with GPU_CORE_GC_STRESS=1}: the same bytes"
+          done

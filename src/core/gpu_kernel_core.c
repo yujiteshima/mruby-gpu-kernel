@@ -18,6 +18,10 @@
  * in the table of kernels compiled when the program was built
  * (gpu_kernel_aot.h) is not compiled here: its pipeline is made from the
  * table's SPIR-V.
+ *
+ * With GPU_KERNEL_AOT_ONLY=1 the table is the only source of kernels: all of
+ * the run-time compile is left out of this file, and the object refers to
+ * nothing that starts a process or makes a file (gpu_kn_aot_only()).
  */
 
 /* This file computes floats on the host (the sum of a reduction's partials,
@@ -37,18 +41,21 @@
 #include "gpu_kernel_core.h"
 #include "gpu_kernel_aot.h"
 #include "gpu_kernel_fuse.h"
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(GPU_KERNEL_AOT_ONLY) || !GPU_KERNEL_AOT_ONLY
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
+#endif
 
 /* The fuse rule has its own names for the limits, and the core's header has
  * the runtime's: they must agree. */
@@ -279,6 +286,8 @@ const char *gpu_kn_compile_message(void) {
 
 /* ---- GLSL to SPIR-V ---- */
 
+#if !defined(GPU_KERNEL_AOT_ONLY) || !GPU_KERNEL_AOT_ONLY
+
 static uint8_t *read_file(const char *path, size_t *size) {
   FILE *f = fopen(path, "rb");
   if (!f) return NULL;
@@ -504,6 +513,40 @@ static uint8_t *glsl_to_spirv(const char *src, size_t src_len, size_t *size) {
   return spv;
 }
 
+#else
+
+/* Record why a kernel that did not come from the table is not made: a build
+ * with GPU_KERNEL_AOT_ONLY=1 has nothing to compile it with, in any mode. What
+ * the message says to do depends on why the table did not give it. */
+#define KN_NO_COMPILE_NOW \
+  "and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1, without the " \
+  "run-time GLSL compile (glslangValidator). "
+
+static void fail_without_compiler(const char *src, size_t src_len, gpu_kernel_aot_mode mode,
+                                  int damaged) {
+  const unsigned long kernels = (unsigned long)gpu_kernel_aot_table_size;
+  char what[160];
+  gpu_kernel_aot_describe(src, src_len, what, sizeof(what));
+  if (mode == GPU_KERNEL_AOT_OFF) {
+    compile_failf(GPU_CORE_COMPILE,
+      "this kernel (%s) was not looked up among the %lu compiled when the program was built, "
+      "because GPU_KERNEL_AOT=off does not use them, " KN_NO_COMPILE_NOW
+      "Set the mode to auto, warn or strict", what, kernels);
+  } else if (damaged) {
+    compile_failf(GPU_CORE_COMPILE,
+      "this kernel (%s) was compiled when the program was built, but the table that holds it is "
+      "damaged, " KN_NO_COMPILE_NOW
+      "Make the table again, and build the program with it", what);
+  } else {
+    compile_failf(GPU_CORE_COMPILE,
+      "this kernel (%s) is not among the %lu compiled when the program was built, "
+      KN_NO_COMPILE_NOW "Precompile the kernel into the table (GPU_KERNEL_PRECOMPILE or "
+      "GPU_KERNEL_TABLE; see the README)", what, kernels);
+  }
+}
+
+#endif
+
 /* ---- Kernels ---- */
 
 /* The kind a pipeline that failed is reported as, so that the binding
@@ -573,7 +616,8 @@ long gpu_kn_dtypes_add_out(int64_t dtype) {
  * were compiled when the program was built; otherwise the source is
  * compiled here, by glslangValidator. What a miss does besides is
  * GPU_KERNEL_AOT's to say (gpu_kn_aot_mode()): nothing, a line on stderr, or
- * an error in place of the compile. */
+ * an error in place of the compile. In a build with GPU_KERNEL_AOT_ONLY=1 a
+ * miss is that error in every mode. */
 static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inputs, int outputs,
                                        int reduce, int words, int kind, const long *in_dtypes,
                                        const long *out_dtypes, int shape) {
@@ -657,6 +701,7 @@ static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inpu
                       "from it\n",
               gpu_kernel_aot_describe(src, src_len, what, sizeof(what)));
     }
+#if !defined(GPU_KERNEL_AOT_ONLY) || !GPU_KERNEL_AOT_ONLY
     if (mode == GPU_KERNEL_AOT_STRICT) {
       compile_failf(GPU_CORE_COMPILE,
         "this kernel (%s) is not among the %lu compiled when the program was built, "
@@ -673,6 +718,17 @@ static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inpu
     }
     spv = compiled = glsl_to_spirv(src, src_len, &spv_size);
     if (!spv) return NULL;
+#else
+    if (mode == GPU_KERNEL_AOT_WARN && !damaged) {   /* a damaged one has its line, above */
+      fprintf(stderr, "mruby-gpu-kernel: refusing a kernel (%s): it is not among the %lu "
+                      "compiled when the program was built, and GPU_KERNEL_AOT_ONLY=1 left the "
+                      "run-time compile out of this build\n",
+              gpu_kernel_aot_describe(src, src_len, what, sizeof(what)),
+              (unsigned long)gpu_kernel_aot_table_size);
+    }
+    fail_without_compiler(src, src_len, mode, damaged);
+    return NULL;
+#endif
   }
 
   const uint32_t storage_buffers = (uint32_t)total_bufs;
@@ -1978,6 +2034,14 @@ const char *gpu_kn_float_text(double value) {
 
 int64_t gpu_kn_aot_count(void) {
   return (int64_t)gpu_kernel_aot_table_size;
+}
+
+long gpu_kn_aot_only(void) {
+#if !defined(GPU_KERNEL_AOT_ONLY) || !GPU_KERNEL_AOT_ONLY
+  return 0;
+#else
+  return 1;
+#endif
 }
 
 long gpu_kn_aot_has(const char *glsl, size_t glsl_size) {

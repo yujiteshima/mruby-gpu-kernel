@@ -10,4 +10,6 @@ sum: 30
 dot: 50
 kernels from the table: 6
 kernels compiled now: 0
-GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) is not among the 6 compiled when the program was built, and GPU_KERNEL_AOT=strict does not compile it now
+aot_only?: false
+GPU::Kernel.compile: GPU::CompileError: this kernel (GPU.kernel, 384 bytes of GLSL) is not among the 6 compiled when the program was built, and GPU_KERNEL_AOT=strict does not compile it now
+GPU::RawKernel: GPU::CompileError: this kernel (a kernel, 126 bytes of GLSL) is not among the 6 compiled when the program was built, and GPU_KERNEL_AOT=strict does not compile it now

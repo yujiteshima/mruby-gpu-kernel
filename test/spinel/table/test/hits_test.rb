@@ -42,11 +42,37 @@ show "dot", (a.dot(b) * 2).to_i
 show "kernels from the table", GPU::Kernel.aot_hits - hits
 show "kernels compiled now", GPU::Kernel.aot_misses - misses
 
-# A kernel that the build did not see: GPU::Kernel.compile of a source made
-# when the program runs.
-begin
-  GPU::Kernel.compile(GPU.kernel_source { |x| x - 7.0 }, 1, 0)
-  puts "compiled"
+# Built with GPU_KERNEL_AOT_ONLY=1, which leaves out the run-time compile, the
+# program prints hits_test.rb.aot_only.expected: the same up to here, and then
+# another reason for refusing a kernel.
+show "aot_only?", GPU::Kernel.aot_only?
+
+# Kernels that the build did not see: GPU::Kernel.compile of a source made
+# when the program runs, and GLSL that is written in the program.
+def refused(label)
+  yield
+  puts "#{label}: compiled"
 rescue GPU::CompileError => e
-  puts "#{e.class}: #{e.message}"
+  puts "#{label}: #{e.class}: #{e.message}"
+end
+
+WRITTEN = <<GLSL
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Buf { float v[]; };
+void main() { v[0] = 1.0; }
+GLSL
+unseen = GPU.kernel_source { |x| x - 7.0 }
+refused("GPU::Kernel.compile") { GPU::Kernel.compile(unseen, 1, 0) }
+refused("GPU::RawKernel") { GPU::RawKernel.new(WRITTEN, buffers: 1) }
+
+# Without the run-time compile no other mode compiles them either, and :off,
+# which does not use the table, leaves nothing to make a kernel from.
+if GPU::Kernel.aot_only?
+  [:auto, :warn, :off].each do |mode|
+    GPU::Kernel.aot_mode = mode
+    refused("#{mode}, GPU::Kernel.compile") { GPU::Kernel.compile(unseen, 1, 0) }
+  end
+  refused("off, a kernel of the table") { GPU::Kernel.compile(k.glsl, 2, 0) }
+  show "kernels refused", GPU::Kernel.aot_misses - misses
 end

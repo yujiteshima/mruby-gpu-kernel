@@ -1,6 +1,7 @@
 /* plan_once.c -- checks of the core that need no device and no mruby. CI's
  * "Build the core alone" job links it with the core and the runtime's core,
- * and runs it.
+ * and runs it: once with the core as it is, and once with
+ * GPU_KERNEL_AOT_ONLY=1.
  *
  * A plan of GPU.fuse serves one call (gpu_kernel_core.h): gpu_kn_fuse_call()
  * takes the plan and empties the list before anything else, whether the call
@@ -200,6 +201,14 @@ int main(void) {
   gpu_kn_outputs_reset();
   gpu_kn_call_args_reset();
   gpu_kn_args_reset();
+
+  /* What the core was compiled as. CI also links and runs this program with
+   * both compiled with GPU_KERNEL_AOT_ONLY=1. */
+#if !defined(GPU_KERNEL_AOT_ONLY) || !GPU_KERNEL_AOT_ONLY
+  check("gpu_kn_aot_only() is 0", gpu_kn_aot_only() == 0);
+#else
+  check("gpu_kn_aot_only() is 1", gpu_kn_aot_only() == 1);
+#endif
 
   printf("%s\n", failures ? "SOME CHECKS FAILED" : "ALL CHECKS PASSED");
   return failures ? 1 : 0;

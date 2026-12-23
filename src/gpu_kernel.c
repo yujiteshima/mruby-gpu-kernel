@@ -624,8 +624,8 @@ static mrb_value kernel_s_precompiled_p(mrb_state *mrb, mrb_value self) {
 }
 
 /* GPU::Kernel.aot_hits and .aot_misses -> kernels made from the table, and
- * kernels that glslangValidator was asked for, since the program started. A
- * kernel that is kept and used again is counted once. */
+ * kernels that glslangValidator was asked for or that were refused, since the
+ * program started. A kernel that is kept and used again is counted once. */
 static mrb_value kernel_s_aot_hits(mrb_state *mrb, mrb_value self) {
   (void)self;
   return mrb_int_value(mrb, (mrb_int)gpu_kn_aot_hits());
@@ -636,6 +636,15 @@ static mrb_value kernel_s_aot_misses(mrb_state *mrb, mrb_value self) {
   return mrb_int_value(mrb, (mrb_int)gpu_kn_aot_misses());
 }
 
+/* GPU::Kernel.aot_only? -> true in a build with GPU_KERNEL_AOT_ONLY=1, which
+ * has no run-time compile: a kernel comes from the table, or it raises
+ * GPU::CompileError. */
+static mrb_value kernel_s_aot_only_p(mrb_state *mrb, mrb_value self) {
+  (void)mrb;
+  (void)self;
+  return mrb_bool_value(gpu_kn_aot_only() != 0);
+}
+
 /* GPU::Kernel.aot_mode -> :auto, :warn, :strict or :off: what happens to a
  * kernel that is not in the table. It starts as the environment variable
  * GPU_KERNEL_AOT says, and as :auto without it.
@@ -643,7 +652,9 @@ static mrb_value kernel_s_aot_misses(mrb_state *mrb, mrb_value self) {
  *   :auto    it is compiled now, by glslangValidator
  *   :warn    the same, and a line on stderr says so
  *   :strict  GPU::CompileError: nothing is compiled when the program runs
- *   :off     the table is not used: every kernel is compiled now */
+ *   :off     the table is not used: every kernel is compiled now
+ *
+ * Where GPU::Kernel.aot_only? is true, "compiled now" is GPU::CompileError. */
 static mrb_value kernel_s_aot_mode(mrb_state *mrb, mrb_value self) {
   (void)self;
   return mrb_symbol_value(mrb_intern_cstr(mrb, gpu_kn_aot_mode_name(gpu_kn_aot_mode())));
@@ -829,6 +840,7 @@ void mrb_mruby_gpu_kernel_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, kernel, "precompiled?", kernel_s_precompiled_p, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, kernel, "aot_hits", kernel_s_aot_hits, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "aot_misses", kernel_s_aot_misses, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, kernel, "aot_only?", kernel_s_aot_only_p, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "aot_mode", kernel_s_aot_mode, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, kernel, "aot_mode=", kernel_s_set_aot_mode, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, kernel, "float_literal", kernel_s_float_literal, MRB_ARGS_REQ(1));
