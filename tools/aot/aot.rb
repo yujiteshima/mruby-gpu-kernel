@@ -25,9 +25,10 @@
 #
 # Only blocks that are plain arithmetic are traced, because tracing runs the
 # block: operators, numbers, the kernel's own functions (sin, where, iterate,
-# ...), locals and constants that the program writes once as a number, and
-# top-level methods made of the same. Anything else is left to the run-time
-# compile, and the report says why.
+# ...), the neighbours of its parameters (x.at(0, 1), x[row, col + 1]), locals
+# and constants that the program writes once as a number, and top-level
+# methods made of the same. Anything else is left to the run-time compile, and
+# the report says why.
 #
 # What the tool gets wrong costs a kernel that is never used, or a kernel that
 # is compiled when the program runs after all; it cannot make a program
@@ -60,6 +61,13 @@ module GPUKernelAOT
   # Zero-argument methods on a traced value (complex parts, conjugate, abs, angle).
   VALUE_METHODS = %i[real imag conj conjugate abs angle].freeze
 
+  # The element's own position, in a kernel's block.
+  POSITIONS = %i[index row col].freeze
+
+  # What a neighbour outside the array is: keywords of a neighbour, and of
+  # every method that takes a kernel's block.
+  BOUNDARY_KEYWORDS = %w[boundary cval].freeze
+
   # Constants of Ruby itself that a block may read.
   CONSTANTS = %w[Math::PI Math::E Float::INFINITY Float::NAN Float::EPSILON].freeze
 
@@ -70,12 +78,14 @@ module GPUKernelAOT
   # A place in a program that makes kernels.
   #   kind      :fuse, :kernel, :map, :map2, :sum or :dot
   #   code      the Ruby that the trace script runs for it
+  #   boundary  the Ruby for its boundary: and cval:, "[:zero, 1.0]" (not for
+  #             :fuse, whose code has them)
   #   refused   why it is not compiled at build time, or nil
   #   prelude   Ruby the block needs before it: locals, constants, methods
   #   uses      [Use]: the calls of a fused object or of a kernel, or the
   #             place itself for map, map2, sum and dot
   Site = Struct.new(:id, :kind, :file, :line, :source, :code, :arity, :reduce, :refused,
-                    :prelude, :uses)
+                    :prelude, :uses, :boundary)
 
   # One use, and what the tracer is asked for it.
   #   requests  for :fuse, lists of argument descriptions for
@@ -226,16 +236,28 @@ module GPUKernelAOT
       call.arguments ? call.arguments.arguments : []
     end
 
+    # The arguments of a call without its keywords.
+    def positional(call)
+      arguments(call).reject { |a| a.type == :keyword_hash_node }
+    end
+
+    # Whether a call has no keywords but boundary: and cval:.
+    def boundary_only?(call)
+      given = keywords(call)
+      given && (given.keys - BOUNDARY_KEYWORDS).empty?
+    end
+
     def site_for(call, parent)
       name = call.name
       if gpu?(call.receiver) && name == :fuse && block?(call)
         fuse_site(call, parent)
       elsif gpu?(call.receiver) && name == :kernel && block?(call)
         kernel_site(call, parent)
-      elsif call.receiver && %i[map sum].include?(name) && block?(call) && arguments(call).empty?
+      elsif call.receiver && %i[map sum].include?(name) && block?(call) && positional(call).empty? &&
+            boundary_only?(call)
         method_site(call, name, [call.receiver])
-      elsif call.receiver && name == :map2 && block?(call) && arguments(call).size == 1
-        method_site(call, name, [call.receiver, arguments(call)[0]])
+      elsif call.receiver && name == :map2 && block?(call) && positional(call).size == 1 && boundary_only?(call)
+        method_site(call, name, [call.receiver, positional(call)[0]])
       elsif call.receiver && name == :dot && call.block.nil? && arguments(call).size == 1
         dot_site(call)
       end
@@ -294,9 +316,9 @@ module GPUKernelAOT
     end
 
     def check_call(node, bound, prelude, problems, depth)
+      return check_neighbour(node, bound, prelude, problems, depth) if neighbour?(node, bound)
       if node.receiver
-        if node.name == :[] && !(node.receiver.type == :local_variable_read_node &&
-                                 bound[node.receiver.name] == :rest)
+        if node.name == :[] && !rest?(node.receiver, bound)
           # v[0] is an argument of a |*v| block. Anything else that is indexed
           # is not a number: `rows.map { |r| r[2] }` is ordinary Ruby.
           problems << "it indexes a value"
@@ -328,6 +350,49 @@ module GPUKernelAOT
                     "nor a method defined once, at the top level of this file"
       end
       arguments(node).each { |a| check(a, bound, prelude, problems, depth) }
+    end
+
+    # The parameter of a |*v| block.
+    def rest?(node, bound)
+      node.type == :local_variable_read_node && bound[node.name] == :rest
+    end
+
+    # x.at(0, 1) or x[row, col + 1], where x is a parameter or, in a |*v|
+    # block, v[0]. `r[2]` is one in a block that is surely a kernel's. In a
+    # `map` of something that may be an Array it is ordinary Ruby, unless it
+    # reads the element's position, which only a kernel's block has.
+    def neighbour?(node, bound)
+      array = node.receiver
+      return false unless array && %i[at []].include?(node.name)
+      return false unless (array.type == :local_variable_read_node && bound[array.name] == true) ||
+                          (array.type == :call_node && array.name == :[] && array.receiver &&
+                           rest?(array.receiver, bound))
+      return true if node.name == :at || @surely_kernel
+      arguments(node).any? do |a|
+        found = false
+        walk(a) { |n, _| found ||= n.type == :call_node && n.receiver.nil? && POSITIONS.include?(n.name) }
+        found
+      end
+    end
+
+    def check_neighbour(node, bound, prelude, problems, depth)
+      places = positional(node)
+      @neighbour_dims ||= places.size
+      ([node.receiver] + places).each { |n| check(n, bound, prelude, problems, depth) }
+      given = keywords(node)
+      if given.nil? || (given.keys - BOUNDARY_KEYWORDS).any?
+        problems << "it gives #{node.name} something other than offsets, boundary: and cval:"
+      else
+        check_boundary(given, bound, prelude, problems, depth)
+      end
+      problems << "it gives #{node.name} a block" if node.block
+    end
+
+    # boundary: and cval:, of a neighbour or of a call with a kernel's block.
+    def check_boundary(given, bound, prelude, problems, depth = 0)
+      mode = given["boundary"]
+      problems << "boundary: is not a Symbol written in the source" unless mode.nil? || mode.type == :symbol_node
+      check(given["cval"], bound, prelude, problems, depth) if given["cval"]
     end
 
     # A top-level method the block calls is copied into the trace, when it is
@@ -384,23 +449,27 @@ module GPUKernelAOT
     end
 
     # [problems or nil, prelude, whether the only problems are locals and
-    # constants that are not followed] of a block.
-    def inspect_block(block)
+    # constants that are not followed] of the block of a call, and of the
+    # call's boundary: and cval:. `surely`: it is a kernel's block for certain.
+    # @neighbour_dims is then how many offsets its neighbours have, or nil.
+    def inspect_block(call, surely)
       prelude = []
       problems = []
-      check(block, {}, prelude, problems)
+      @surely_kernel = surely
+      @neighbour_dims = nil
+      check_boundary(keywords(call) || {}, {}, prelude, problems)
+      check(call.block, {}, prelude, problems)
       [problems.empty? ? nil : problems.uniq.join("; "), prelude.uniq.join("\n"),
        !problems.empty? && problems.all? { |p| p.start_with?("it reads the ") }]
     end
 
-    # The keywords of a call, name -> value node; nil when the call has
-    # anything else among its arguments (a positional argument, `**opts`, a
-    # key that is not a plain symbol): what it is called with is then not
+    # The keywords of a call, name -> value node; nil when it has `**opts` or
+    # a key that is not a plain symbol: what it is called with is then not
     # written in the source.
     def keywords(call)
       found = {}
       arguments(call).each do |a|
-        return nil unless a.type == :keyword_hash_node
+        next unless a.type == :keyword_hash_node
         a.elements.each do |e|
           return nil unless e.type == :assoc_node && e.key.type == :symbol_node && e.key.unescaped
           found[e.key.unescaped] = e.value
@@ -484,9 +553,9 @@ module GPUKernelAOT
       site.code = call.slice
       given = keywords(call)
       stated = given && given["arity"]
-      if given.nil? || (given.keys - ["arity"]).any?
+      if given.nil? || positional(call).any? || (given.keys - ["arity"] - BOUNDARY_KEYWORDS).any?
         site.refused = "what it is called with is not written in the source " \
-                       "(only arity: with an Integer is followed)"
+                       "(only arity: with an Integer, boundary: and cval: are followed)"
       elsif stated.nil?
         site.arity = block_arity(call.block)
         site.refused = "the number of arguments is not written (a |*v| block needs arity: " \
@@ -496,14 +565,15 @@ module GPUKernelAOT
       else
         site.refused = "arity: is not an Integer written in the source"
       end
-      problems, site.prelude = inspect_block(call.block)
+      problems, site.prelude = inspect_block(call, true)
       site.refused ||= problems
       return site if site.refused
+      dims = @neighbour_dims
 
       calls = uses_of(call, parent)
       if calls.empty?
         use = Use.new(site.line, "(no call found)", ["no call of this object was found"], nil, false)
-        fill_fuse_use(use, [nil] * site.arity)
+        fill_fuse_use(use, [nil] * site.arity, dims)
         site.uses << use
       end
       calls.each do |c|
@@ -511,11 +581,11 @@ module GPUKernelAOT
         use = Use.new(c.location.start_line, c.slice, notes, nil, false)
         if c.block || arguments(c).any? { |a| %i[splat_node keyword_hash_node].include?(a.type) }
           notes << "its arguments are not written one by one"
-          fill_fuse_use(use, [nil] * site.arity)
+          fill_fuse_use(use, [nil] * site.arity, dims)
         else
           args = arguments(c).map { |a| fuse_argument(a, notes) }
           if args.size == site.arity
-            fill_fuse_use(use, args)
+            fill_fuse_use(use, args, dims)
           else
             use.skipped = "it has #{args.size} argument(s), and the block takes #{site.arity}"
           end
@@ -578,8 +648,9 @@ module GPUKernelAOT
     # stretched, or not, or make the others stretched: the signature depends
     # on nothing else. Shapes the source does give are kept, and the made-up
     # ones are made to go with them, with as many dimensions or one more.
-    # When no shape is known, up to @max_rank dimensions are tried.
-    def fill_fuse_use(use, args)
+    # When no shape is known, up to @max_rank dimensions are tried. A block
+    # that reads neighbours says how many dimensions the result has: `dims`.
+    def fill_fuse_use(use, args, dims)
       if args.all? { |a| a.is_a?(String) || (a.is_a?(Array) && a[0] && a[1]) }
         use.requests = [args.map { |a| a.is_a?(String) ? a : describe(a[0], a[1]) }]
         use.exact = true
@@ -593,10 +664,10 @@ module GPUKernelAOT
       end
       shape_sets = if base
                      ones = [1] * base.size
-                     more = base.size < 4 ? [[2] + base, [2] + ones] : []
-                     [->(_i) { ([base, ones] + more).uniq }]
+                     lead = [2] * (dims ? [dims - base.size, 0].max : (base.size < 4 ? 1 : 0))
+                     [->(_i) { [base, ones, lead + base, lead + ones].uniq }]
                    else
-                     (1..@max_rank).map do |rank|
+                     (dims ? [dims] : (1..@max_rank)).map do |rank|
                        lambda do |i|
                          stretched = [1] * rank
                          stretched[i % rank] = 2 if rank > 1
@@ -646,11 +717,13 @@ module GPUKernelAOT
       site = new_site(:kernel, call)
       site.code = call.block.slice
       given = keywords(call)
-      if given.nil? || (given.keys - %w[arity reduce dtypes]).any?
+      if given.nil? || positional(call).any? || (given.keys - %w[arity reduce dtypes] - BOUNDARY_KEYWORDS).any?
         site.refused = "what it is called with is not written in the source " \
-                       "(arity:, reduce: and dtypes: are followed, when they are written out)"
+                       "(arity:, reduce:, dtypes:, boundary: and cval: are followed, " \
+                       "when they are written out)"
         return site
       end
+      site.boundary = boundary_code(given)
       arity = given["arity"]
       reduce = given["reduce"]
       dtypes = given["dtypes"]
@@ -679,7 +752,7 @@ module GPUKernelAOT
           site.refused ||= "dtypes: does not name #{inputs} array class(es) written in the source"
         end
       end
-      problems, site.prelude = inspect_block(call.block)
+      problems, site.prelude = inspect_block(call, true)
       site.refused ||= problems
       return site if site.refused
 
@@ -704,6 +777,10 @@ module GPUKernelAOT
       site
     end
 
+    def boundary_code(given)
+      "[#{given['boundary'] ? given['boundary'].slice : ':clamp'}, #{given['cval'] ? given['cval'].slice : 'nil'}]"
+    end
+
     def method_site(call, name, arrays)
       return nil if literal?(call.receiver)
       return nil if arrays.any? { |a| %i[splat_node keyword_hash_node].include?(a.type) }
@@ -711,16 +788,18 @@ module GPUKernelAOT
       site.code = call.block.slice
       site.arity = arrays.size.to_s
       site.reduce = name == :sum ? ":sum" : "nil"
-      problems, site.prelude, only_reads = inspect_block(call.block)
+      site.boundary = boundary_code(keywords(call))
       notes = []
       letters = describe_arrays(arrays, notes)
-      # `map` with a block is every Array's too. A block that is not a
-      # kernel's, on something that is not known to be a GPU array, is
-      # ordinary Ruby and none of this tool's business. A block that is
-      # arithmetic, and only reads something this tool does not follow, may
-      # well be a kernel: it is reported, so that it is not a surprise on the
-      # device.
-      return nil if problems && letters.none? && !only_reads
+      surely = letters.any? || keywords(call).any?
+      problems, site.prelude, only_reads = inspect_block(call, surely)
+      # `map` with a block is every Array's too, though not with boundary: or
+      # cval:. A block that is not a kernel's, on something that is not known
+      # to be a GPU array, is ordinary Ruby and none of this tool's business.
+      # A block that is arithmetic, and only reads something this tool does
+      # not follow, may well be a kernel: it is reported, so that it is not a
+      # surprise on the device.
+      return nil if problems && !surely && !only_reads
       site.refused = problems
       site.uses << Use.new(site.line, call.slice.lines.first.strip, notes, code_lists(letters), letters.all?)
       site
@@ -810,10 +889,10 @@ module GPUKernelAOT
         end
       end
 
-      def self.kernel(arity, reduce, requests, quiet)
+      def self.kernel(arity, reduce, boundary, requests, quiet)
         inputs = GPU.kernel_inputs(arity, @block)
         GPU.check_reduce(reduce)
-        trace(GPU.trace_tree(inputs, &@block), inputs, reduce, requests, quiet)
+        trace(GPU.trace_tree(inputs, *boundary, &@block), inputs, reduce, requests, quiet)
       end
 
       def self.dot(requests, quiet)
@@ -852,7 +931,7 @@ module GPUKernelAOT
       lines << "#{TRACE_MODULE}.dot(#{requests.inspect}, #{quiet})"
     else
       lines << "#{TRACE_MODULE}.block = proc #{site.code}"
-      lines << "#{TRACE_MODULE}.kernel(#{site.arity}, #{site.reduce}, #{requests.inspect}, #{quiet})"
+      lines << "#{TRACE_MODULE}.kernel(#{site.arity}, #{site.reduce}, #{site.boundary}, #{requests.inspect}, #{quiet})"
     end
     lines.join("\n") + "\n"
   end

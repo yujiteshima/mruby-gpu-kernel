@@ -122,6 +122,43 @@ expect("a fused object whose call the tool does not see", "table", [1.0, 2.0, 3.
   apply(GPU.fuse { |x| x + 1 }, a)
 end
 
+# ---- neighbours, and what is outside the array ----
+
+def slope(arr)                   # an array whose dtype and shape the source does not tell
+  arr.map { |x| x.at(1) - x }
+end
+expect("a neighbour by an offset", "table", [1.0, 1.0, 1.0, 0.0]) { slope(a) }
+expect("a neighbour by a coordinate", "table", [3.0, 3.0, 3.0, 2.0]) do
+  a.map { |x| x[index + 1] - x + 2 }
+end
+outside = -1.0
+expect("boundary: and cval: of the call", "table", [-1.0, -1.0, 0.0, 1.0]) do
+  a.map(boundary: :zero, cval: outside) { |x| x.at(-2) }
+end
+expect("boundary: of the access", "table", [2.0, 3.0, 0.0, 1.0]) do
+  a.map { |x| x.at(2, boundary: :wrap) }
+end
+mode = :reflect
+expect("a boundary: that is not written there", "glslang", [2.0, 1.0, 0.0, 0.0]) do
+  a.map(boundary: mode) { |x| x.at(-3) }
+end
+expect("a boundary: of the access that is not written there", "glslang", [1.0, 0.0, 0.0, 1.0]) do
+  a.map { |x| x.at(-2, boundary: mode) }
+end
+
+# The offsets say how many dimensions the arrays have.
+expect("a fused neighbour in 3-D, in a call the tool does not see", "table", [[[1.0, 0.0], [3.0, 2.0]]]) do
+  apply(GPU.fuse(boundary: :wrap) { |x| x.at(0, 0, 1) }, GPU::SFloat.new(1, 2, 2).seq)
+end
+expect("a neighbour of an argument of a |*v| block", "table", "1:es") do
+  f = GPU.fuse(arity: 2) { |*v| v[0].at(1) * v[1] }
+  f.(a, 2.0)
+  f.signatures[0]
+end
+
+# `r[0]` in a map of an Array is ordinary Ruby, and no kernel.
+expect("an Array's map that indexes its elements", "nothing new", [1, 3]) { [[1, 2], [3, 4]].map { |r| r[0] } }
+
 # ---- a helper method is copied as it is written ----
 
 def soft(x)

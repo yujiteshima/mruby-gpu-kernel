@@ -30,6 +30,7 @@ env:
     test/spinel/test/table_test.rb
     test/spinel/test/extensions_test.rb
     test/spinel/test/complex_test.rb
+    test/spinel/test/stencil_test.rb
 
   # The Spinel commit that the "spin test" job builds and caches. Move it in a
   # pull request of its own, which the programs of test/spinel must pass.

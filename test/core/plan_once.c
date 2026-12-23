@@ -166,6 +166,11 @@ int main(void) {
   check("call_check_axis rejects NULL kernel",
         gpu_kn_call_check_axis(NULL) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
 
+  /* The dimensions of a block that reads neighbours, without a device. */
+  check("gpu_kn_ndim(NULL) is 0", gpu_kn_ndim(NULL) == 0);
+  check("set_ndim rejects NULL kernel",
+        gpu_kn_set_ndim(NULL, 2) == -1 && gpu_core_last_error_kind() == GPU_CORE_ARGUMENT);
+
   /* Complex dtype validation paths that need no device. */
   check("gpu_kn_buffer_dtype(NULL) is FLOAT32",
         gpu_kn_buffer_dtype(NULL) == GPU_CORE_DTYPE_FLOAT32);

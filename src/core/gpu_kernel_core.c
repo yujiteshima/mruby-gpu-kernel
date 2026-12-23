@@ -68,6 +68,7 @@ struct gpu_kernel {
   int fused;         /* compiled for GPU.fuse: dispatched by gpu_kn_fuse_call* */
   int raw;           /* compiled for GPU::RawKernel: dispatched by gpu_kn_raw_call() */
   int shape;         /* the block reads index(d): the push constants carry the shape */
+  int ndim;          /* the arrays' dimensions when the block reads neighbours, 0 for any */
   int precompiled;   /* its SPIR-V came from the table, not from glslangValidator */
   long in_dtype_inline[2];  /* inline storage when inputs <= 2 */
   long *in_dtypes;          /* heap storage when inputs > 2 (not for GPU.fuse / GPU::RawKernel) */
@@ -974,6 +975,7 @@ long gpu_kn_outputs(const gpu_kernel *k)     { return k ? k->outputs : 0; }
 long gpu_kn_reduce(const gpu_kernel *k)      { return k ? k->reduce : 0; }
 long gpu_kn_has_axis(const gpu_kernel *k)    { return k ? k->has_axis : 0; }
 int64_t gpu_kn_axis(const gpu_kernel *k)     { return k && k->has_axis ? k->axis : 0; }
+long gpu_kn_ndim(const gpu_kernel *k)        { return k ? k->ndim : 0; }
 long gpu_kn_fused(const gpu_kernel *k)       { return k ? k->fused : 0; }
 long gpu_kn_raw(const gpu_kernel *k)         { return k ? k->raw : 0; }
 long gpu_kn_out_dtype(const gpu_kernel *k)   { return gpu_kn_out_dtype_at(k, 0); }
@@ -988,6 +990,16 @@ long gpu_kn_precompiled(const gpu_kernel *k) { return k ? k->precompiled : 0; }
 
 long gpu_kn_in_dtype(const gpu_kernel *k, long i) {
   return k && !k->fused && !k->raw && i >= 0 && i < k->inputs ? kn_in_dtype(k, (int)i) : 0;
+}
+
+long gpu_kn_set_ndim(gpu_kernel *k, int64_t ndim) {
+  if (!k || k->fused || k->raw || ndim < 0 || ndim > GPU_CORE_MAX_DIMS) {
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "gpu_kn_set_ndim: takes a kernel of GPU.kernel and 0 to %d dimensions, got %lld",
+      GPU_CORE_MAX_DIMS, (long long)ndim);
+  }
+  k->ndim = (int)ndim;
+  return 0;
 }
 
 /* ---- GPU::Kernel#call ---- */
@@ -1078,6 +1090,13 @@ static long check_arrays_list(const gpu_kernel *k, gpu_core_buffer *const *bufs,
         "shape mismatch: %s vs %s (map2 and GPU.kernel need one shape; GPU.fuse broadcasts)",
         shape_text(sa, a), shape_text(sb, b));
     }
+  }
+  if (k->ndim != 0 && an != (uint32_t)k->ndim) {
+    char sa[KN_SHAPE_TEXT];
+    return gpu_core_fail(GPU_CORE_SHAPE,
+      "this kernel's block names a neighbour in %d dimension%s (one offset for each), "
+      "and an array of shape %s has %u",
+      k->ndim, k->ndim == 1 ? "" : "s", shape_text(sa, a), (unsigned)an);
   }
   /* A kernel reads its inputs as the dtypes it was compiled for. For other
    * arrays the binding asks GPU::Kernel#variant for the block compiled

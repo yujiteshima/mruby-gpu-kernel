@@ -2397,6 +2397,557 @@ end
 
 test_complex_arrays
 
+# ---- neighbours: x.at(dr, dc) and x[row + dr, col + dc] ----
+#
+# In methods, as the tests above: a local of the program named row, col or
+# index would hide the block's own.
+
+BOUNDARIES = [:clamp, :zero, :reflect, :wrap]
+
+# Where the coordinate c is read in a dimension of n elements, by the
+# definition of each mode; nil for outside.
+def reference_place(c, n, boundary)
+  case boundary
+  when :clamp   then c < 0 ? 0 : (c >= n ? n - 1 : c)
+  when :zero    then c >= 0 && c < n ? c : nil
+  when :reflect then ((0...n).to_a + (0...n).to_a.reverse)[c % (2 * n)]
+  when :wrap    then c % n
+  end
+end
+
+# x.at(*offsets) for each element of an array, worked out on the host.
+def reference_at(flat, shape, offsets, boundary, cval = 0)
+  places = (0...shape.size).map do |d|
+    (0...shape[d]).map { |c| reference_place(c + offsets[d], shape[d], boundary) }
+  end
+  (0...flat.size).map do |i|
+    place = 0
+    step = 1
+    (shape.size - 1).downto(0) do |d|
+      c = places[d][i % shape[d]]
+      i = i / shape[d]
+      place = place.nil? || c.nil? ? nil : place + c * step
+      step *= shape[d]
+    end
+    place.nil? ? cval : flat[place]
+  end
+end
+
+# Values that tell the elements of a small array from one another.
+def distinct(n)
+  (0...n).map { |i| (i * 37 + 11) % 251 }
+end
+
+def test_neighbours_1d
+  a = GPU::SFloat[0, 1, 4, 9, 16]
+  assert_ary("1-D: x.at(1) - x.at(-1)", [1.0, 4.0, 8.0, 12.0, 7.0], a.map { |x| x.at(1) - x.at(-1) }.to_a)
+  assert_ary("1-D: x[index + 1] - x[index - 1]", [1.0, 4.0, 8.0, 12.0, 7.0],
+             a.map { |x| x[index + 1] - x[index - 1] }.to_a)
+  assert_ary("1-D: x[index(0) + 1], and x[index], which is x", [1.0, 4.0, 9.0, 16.0, 16.0],
+             a.map { |x| x[index(0) + 1] + x[index] - x }.to_a)
+  # More than one workgroup, with neighbours in the next one.
+  assert_ary("1-D: a second difference over 1000 elements", [1.0] + [2.0] * 998 + [-1997.0],
+             GPU::SFloat.new(1000).seq.map { |x| x * x }.map { |x| x.at(1) - x * 2 + x.at(-1) }.to_a)
+
+  # The modes, written out. SciPy calls them nearest, constant, reflect, wrap.
+  abcd = GPU::SFloat[1, 2, 3, 4]
+  left = { clamp: [1, 1, 1, 2], zero: [0, 0, 1, 2], reflect: [2, 1, 1, 2], wrap: [3, 4, 1, 2] }
+  right = { clamp: [3, 4, 4, 4], zero: [3, 4, 0, 0], reflect: [3, 4, 4, 3], wrap: [3, 4, 1, 2] }
+  BOUNDARIES.each do |mode|
+    assert_ary("1-D #{mode}: two to the left", left[mode], abcd.map(boundary: mode) { |x| x.at(-2) }.to_a)
+    assert_ary("1-D #{mode}: two to the right", right[mode], abcd.map(boundary: mode) { |x| x.at(2) }.to_a)
+  end
+  assert_ary("1-D: :clamp is the default", left[:clamp], abcd.map { |x| x.at(-2) }.to_a)
+
+  # Offsets of many times the array, as an argument and written in the block.
+  flat = distinct(4)
+  x4 = GPU::SFloat.cast(flat)
+  BOUNDARIES.each do |mode|
+    f = GPU.fuse(boundary: mode) { |x, d| x.at(d) }
+    ends = [2147483647, -2147483647, -2147483648]
+    wrong = ((-13..13).to_a + ends).reject { |d| f.call(x4, d).to_a == reference_at(flat, [4], [d], mode) }
+    assert_true("1-D #{mode}: offsets -13 to 13, and the ends of int32", wrong.empty?, "wrong at #{wrong.inspect}")
+    wrong = ends.reject do |d|
+      x4.map(boundary: mode) { |x| x.at(d) }.to_a == reference_at(flat, [4], [d], mode)
+    end
+    assert_true("1-D #{mode}: the ends of int32, written in the block", wrong.empty?, "wrong at #{wrong.inspect}")
+  end
+end
+
+def test_neighbours_2d
+  # Every corner and edge, from one shader for each mode.
+  shapes = [[1, 1], [1, 4], [4, 1], [2, 2], [3, 5]]
+  BOUNDARIES.each do |mode|
+    f = GPU.fuse(boundary: mode) { |x, dr, dc| x.at(dr, dc) }
+    shapes.each do |shape|
+      flat = distinct(shape[0] * shape[1])
+      x = GPU::SFloat.cast(flat).reshape(*shape)
+      wrong = []
+      (-3..3).each do |dr|
+        (-3..3).each do |dc|
+          wrong << [dr, dc] unless f.call(x, dr, dc).to_a.flatten == reference_at(flat, shape, [dr, dc], mode)
+        end
+      end
+      assert_true("2-D #{mode}: 49 offsets over #{shape.inspect}", wrong.empty?, "wrong at #{wrong.inspect}")
+    end
+    assert_true("2-D #{mode}: one signature for every shape", f.signatures == ["2:ess:fii"], f.signatures.inspect)
+  end
+
+  # A 5-point Laplacian and Sobel's gradients of an image of several
+  # workgroups, against the same sums on the host.
+  h = 33
+  w = 41
+  flat = distinct(h * w)
+  img = GPU::SFloat.cast(flat).reshape(h, w)
+  around = {}
+  (-1..1).each { |dr| (-1..1).each { |dc| around[[dr, dc]] = reference_at(flat, [h, w], [dr, dc], :clamp) } }
+  up, down, left, right = around[[-1, 0]], around[[1, 0]], around[[0, -1]], around[[0, 1]]
+  want = (0...h * w).map { |i| up[i] + down[i] + left[i] + right[i] - 4 * flat[i] }
+  laplacian = GPU.fuse { |x| x.at(-1, 0) + x.at(1, 0) + x.at(0, -1) + x.at(0, 1) - x * 4 }
+  got = nil
+  used = dispatches { got = laplacian.call(img) }
+  assert_true("a 5-point Laplacian by GPU.fuse", got.to_a.flatten == want)
+  assert_true("...is one dispatch, and has the array's shape", used == ["fuse"] && got.shape == [h, w],
+              [used, got.shape].inspect)
+  used = dispatches do
+    got = img.map { |x| x[row - 1, col] + x[row + 1, col] + x[row, col - 1] + x[row, col + 1] - x * 4 }
+  end
+  assert_true("a 5-point Laplacian by map and coordinates", got.to_a.flatten == want)
+  assert_true("...is one dispatch, and has the array's shape", used == ["kernel"] && got.shape == [h, w],
+              [used, got.shape].inspect)
+
+  nw, ne, sw, se = around[[-1, -1]], around[[-1, 1]], around[[1, -1]], around[[1, 1]]
+  gx = (0...h * w).map { |i| ne[i] + 2 * right[i] + se[i] - nw[i] - 2 * left[i] - sw[i] }
+  gy = (0...h * w).map { |i| sw[i] + 2 * down[i] + se[i] - nw[i] - 2 * up[i] - ne[i] }
+  sobel = GPU.fuse do |x|
+    [x.at(-1, 1) + x.at(0, 1) * 2 + x.at(1, 1) - x.at(-1, -1) - x.at(0, -1) * 2 - x.at(1, -1),
+     x.at(1, -1) + x.at(1, 0) * 2 + x.at(1, 1) - x.at(-1, -1) - x.at(-1, 0) * 2 - x.at(-1, 1)]
+  end
+  used = dispatches { got = sobel.call(img) }
+  assert_true("Sobel: eight neighbours and two results are one dispatch", used == ["fuse"], used.inspect)
+  assert_true("Sobel: gx", got[0].to_a.flatten == gx)
+  assert_true("Sobel: gy", got[1].to_a.flatten == gy)
+
+  # The same from bytes: in int32, and with a third result of another dtype.
+  k = GPU.kernel(dtypes: GPU::UInt8) do |x|
+    near = ->(dr, dc) { int32(x.at(dr, dc)) }
+    dx = near.(-1, 1) + near.(0, 1) * 2 + near.(1, 1) - near.(-1, -1) - near.(0, -1) * 2 - near.(1, -1)
+    dy = near.(1, -1) + near.(1, 0) * 2 + near.(1, 1) - near.(-1, -1) - near.(-1, 0) * 2 - near.(-1, 1)
+    [dx, dy, uint8(min(abs(dx) + abs(dy), 255))]
+  end
+  bytes = GPU::UInt8.cast(flat).reshape(h, w)
+  used = dispatches { got = k.call(bytes) }
+  assert_true("Sobel of a UInt8 image: one dispatch, for Int32, Int32 and UInt8",
+              used == ["kernel"] && got.map { |g| g.class } == [GPU::Int32, GPU::Int32, GPU::UInt8],
+              [used, got.map { |g| g.class }].inspect)
+  size = (0...h * w).map { |i| [gx[i].abs + gy[i].abs, 255].min }
+  assert_true("Sobel of a UInt8 image: the values", got.map { |g| g.to_a.flatten } == [gx, gy, size])
+end
+
+def test_neighbours_3d_4d
+  shape = [3, 4, 5]
+  flat = distinct(60)
+  vol = GPU::SFloat.cast(flat).reshape(*shape)
+  steps = [[1, 0, 0], [0, -1, 0], [0, 0, 1], [-1, 1, -2], [4, -5, 7]]
+  BOUNDARIES.each do |mode|
+    f = GPU.fuse(boundary: mode) { |x, a, b, c| x.at(a, b, c) }
+    wrong = steps.reject { |o| f.call(vol, *o).to_a.flatten == reference_at(flat, shape, o, mode) }
+    assert_true("3-D #{mode}: GPU.fuse", wrong.empty?, "wrong at #{wrong.inspect}")
+    want = reference_at(flat, shape, [1, 0, -1], mode)
+    got = [vol.map(boundary: mode) { |x| x.at(1, 0, -1) },
+           vol.map(boundary: mode) { |x| x[index(0) + 1, index(1), index(2) - 1] }]
+    assert_true("3-D #{mode}: map, by offsets and by coordinates", got.all? { |g| g.to_a.flatten == want })
+  end
+  want = flat.map { |v| -6 * v }
+  steps[0, 3].each do |o|
+    [o, o.map { |v| -v }].each do |face|
+      reference_at(flat, shape, face, :clamp).each_with_index { |v, i| want[i] += v }
+    end
+  end
+  heat = GPU.fuse do |x|
+    x.at(1, 0, 0) + x.at(-1, 0, 0) + x.at(0, 1, 0) + x.at(0, -1, 0) + x.at(0, 0, 1) + x.at(0, 0, -1) - x * 6
+  end
+  got = nil
+  used = dispatches { got = heat.call(vol) }
+  assert_true("a 7-point Laplacian of a volume", got.to_a.flatten == want && got.shape == shape)
+  assert_true("...is one dispatch", used == ["fuse"], used.inspect)
+
+  shape = [2, 3, 2, 3]
+  flat = distinct(36)
+  a4 = GPU::SFloat.cast(flat).reshape(*shape)
+  BOUNDARIES.each do |mode|
+    want = reference_at(flat, shape, [1, -1, 1, 2], mode)
+    got = [GPU.fuse(boundary: mode) { |x| x.at(1, -1, 1, 2) }.call(a4),
+           a4.map(boundary: mode) { |x| x.at(1, -1, 1, 2) }]
+    assert_true("4-D #{mode}: GPU.fuse and map", got.all? { |g| g.to_a.flatten == want })
+  end
+end
+
+def test_neighbour_dtypes
+  # A row of 5 bytes or halfwords is no whole number of words. cval: is
+  # converted to the array's dtype: 300 is 44 as a UInt8.
+  shape = [3, 5]
+  flat = distinct(15)
+  [[GPU::UInt8, flat, 300, 44],
+   [GPU::UInt16, flat.map { |v| v * 257 }, 65537, 1],
+   [GPU::Int32, flat.map { |v| v * 1000003 - 99999999 }, -7, -7],
+   [GPU::SFloat, flat.map { |v| v + 0.5 }, 1.5, 1.5]].each do |klass, values, cval, stored|
+    x = klass.cast(values).reshape(*shape)
+    BOUNDARIES.each do |mode|
+      given = mode == :zero ? cval : nil
+      want = reference_at(values, shape, [-1, 2], mode, stored)
+      got = [x.map(boundary: mode, cval: given) { |v| v.at(-1, 2) },
+             GPU.fuse(boundary: mode, cval: given) { |v| v.at(-1, 2) }.call(x)]
+      assert_true("#{klass} #{mode}: map and GPU.fuse",
+                  got.all? { |g| g.class == klass && g.to_a.flatten == want }, got.map { |g| g.to_a }.inspect)
+    end
+  end
+  u8 = GPU::UInt8[1, 2]
+  { 300 => 44, -1 => 255, 2.7 => 2, 300.0 => 255, -4.0 => 0, 0.0 / 0.0 => 0 }.each do |cval, stored|
+    got = u8.map { |x| x.at(-1, boundary: :zero, cval: cval) }
+    assert_array("UInt8: cval: #{cval} is #{stored}, as fill(#{cval}) is", GPU::UInt8, [stored, 1], got)
+    assert_array("...fill(#{cval})", GPU::UInt8, [stored], GPU::UInt8.new(1).fill(cval))
+  end
+  assert_array("UInt8: a neighbour is a UInt8, and its sum wraps around", GPU::UInt8, [44, 200],
+               GPU::UInt8[200, 100].map { |x| x + x.at(1) })
+  assert_array("...unless it is converted first", GPU::Int32, [300, 200],
+               GPU::UInt8[200, 100].map { |x| int32(x) + x.at(1) })
+  assert_true("SFloat: an infinite cval:",
+              GPU::SFloat[2, 5].map(boundary: :zero, cval: -Float::INFINITY) { |x| x.at(1) }.to_a ==
+              [5.0, -Float::INFINITY])
+
+  # Complex arrays have 1 to 3 dimensions.
+  re = distinct(12)
+  im = re.map { |v| 100 - v }
+  [[12], [3, 4], [2, 3, 2]].each do |cshape|
+    z = GPU::SFloat.cast(re).reshape(*cshape)
+                    .map2(GPU::SFloat.cast(im).reshape(*cshape)) { |a, b| complex(a, b) }
+    o = [-1, 1, 1][0, cshape.size]
+    BOUNDARIES.each do |mode|
+      cval = mode == :zero ? GPU.complex(3, -2) : nil
+      want_re = reference_at(re, cshape, o, mode, 3)
+      want_im = reference_at(im, cshape, o, mode, -2)
+      want = (0...12).map { |i| [want_re[i], want_im[i]] }.flatten
+      got = [z.map(boundary: mode, cval: cval) { |c| c.at(*o) },
+             GPU.fuse(boundary: mode, cval: cval) { |c| c.at(*o) }.call(z)]
+      assert_true("GPU::SComplex #{cshape.size}-D #{mode}: map and GPU.fuse",
+                  got.all? { |g| g.class == GPU::SComplex && g.shape == cshape && g.to_a.flatten == want },
+                  got.map { |g| g.to_a }.inspect)
+    end
+  end
+  z = GPU::SComplex.cast([[1, 2], [3, 4], [5, -6]])
+  assert_array("GPU::SComplex: a difference of neighbours", GPU::SComplex, [[2.0, 2.0], [4.0, -8.0], [2.0, -10.0]],
+               z.map { |c| c.at(1) - c.at(-1) })
+  assert_array("GPU::SComplex: the parts of a neighbour, and a real cval:", GPU::SFloat, [7.0, -1.0, 5.0],
+               GPU.fuse { |c| d = c.at(1, boundary: :zero, cval: 5); d.real + d.imag }.call(z))
+  assert_array("GPU::SComplex and GPU::SFloat: a neighbour of each", GPU::SComplex,
+               [[3.0, 4.0], [5.0, -6.0], [50.0, -60.0]],
+               GPU.fuse { |c, x| c.at(1) * x.at(-1) }.call(z, GPU::SFloat[1, 10, 100]))
+end
+
+def test_neighbour_boundaries
+  a = GPU::SFloat[1, 2, 3, 4]
+  # An access can have a mode of its own, whatever the call's is.
+  each_mode = GPU.fuse { |x| BOUNDARIES.map { |mode| x.at(-2, boundary: mode) } }
+  got = nil
+  used = dispatches { got = each_mode.call(a) }
+  assert_true("the four modes of one neighbour in one dispatch",
+              used == ["fuse"] && got.map { |g| g.to_a } == [[1, 1, 1, 2], [0, 0, 1, 2], [2, 1, 1, 2], [3, 4, 1, 2]],
+              got.map { |g| g.to_a }.inspect)
+  assert_ary("an access's own boundary: comes before the call's", [47.0, 11.0, 22.0, 33.0],
+             GPU.fuse(boundary: :wrap) { |x| x.at(-1) * 10 + x.at(-1, boundary: :zero, cval: 7) }.call(a).to_a)
+  assert_ary("...and does not take the call's cval:, which one with cval: alone replaces", [570.0, 111.0, 222.0, 333.0],
+             GPU.fuse(boundary: :zero, cval: 5) { |x|
+               x.at(-1) * 100 + x.at(-1, cval: 7) * 10 + x.at(-1, boundary: :zero)
+             }.call(a).to_a)
+  assert_ary("x[...] takes them too", [9.0, 1.0, 2.0, 3.0],
+             a.map { |x| x[index - 1, boundary: :zero, cval: 9] }.to_a)
+  assert_ary("cval: is an argument of GPU.fuse", [2.5, 1.0, 2.0, 3.0],
+             GPU.fuse { |x, c| x.at(-1, boundary: :zero, cval: c) }.call(a, 2.5).to_a)
+  assert_ary("cval: is an expression of the element", [10.0, 1.0, 2.0, 3.0],
+             a.map { |x| x.at(-1, boundary: :zero, cval: x * 10) }.to_a)
+  assert_ary("GPU.kernel, map2 and sum take them as GPU.fuse does", [4.0, 1.0, 2.0, 3.0],
+             GPU.kernel(boundary: :wrap) { |x| x.at(-1) }.call(a).to_a)
+  assert_ary("...map2", [14.0, 21.0, 32.0, 43.0],
+             a.map2(a, boundary: :wrap) { |x, y| x * 10 + y.at(-1) }.to_a)
+  assert_near("...sum", 9.0 + 10, a.sum(boundary: :zero, cval: 10) { |x| x.at(1) })
+  assert_true("...and GPU.kernel_source",
+              GPU.kernel_source(boundary: :wrap) { |x| x.at(1) }.include?("at_wrap(idx, 1, pc.n)") &&
+              GPU.kernel_source { |x| x.at(1) }.include?("at_clamp(idx, 1, pc.n)"))
+end
+
+def test_neighbour_coordinates
+  img = GPU::SFloat.new(3, 4).seq
+  a = GPU::SFloat[1, 2, 3, 4]
+
+  # Coordinates written from the element's own are offsets: the same kernel.
+  assert_true("x[row - 1, col] is x.at(-1, 0)",
+              GPU.kernel { |x| x[row - 1, col] }.equal?(GPU.kernel { |x| x.at(-1, 0) }))
+  assert_true("x[index(0), col + 1 + 1] is x.at(0, 2)",
+              GPU.kernel { |x| x[index(0), col + 1 + 1] }.equal?(GPU.kernel { |x| x.at(0, 2) }))
+  assert_true("x[row + i - 1, col] is x.at(i - 1, 0), in a loop",
+              GPU.kernel { |x| iterate(0, 3) { |s, i| s + x[row + i - 1, col] } }
+                 .equal?(GPU.kernel { |x| iterate(0, 3) { |s, i| s + x.at(i - 1, 0) } }))
+  assert_true("x[index + 1] is x.at(1)", GPU.kernel_source { |x| x[index + 1] } == GPU.kernel_source { |x| x.at(1) })
+
+  # Any other is a place in the array, and one below 0 is outside it.
+  { clamp: [1, 4], zero: [0, 0], reflect: [1, 3], wrap: [4, 2] }.each do |mode, (first, last)|
+    got = GPU.fuse(boundary: mode) { |x| [x[-1], x[5]] }.call(a).map { |g| g.to_a }
+    assert_true("#{mode}: x[-1] and x[5] of four elements", got == [[first] * 4, [last] * 4], got.inspect)
+  end
+  assert_ary("an array read backwards", [4.0, 3.0, 2.0, 1.0], a.map { |x| x[index * -1 + 3] }.to_a)
+  assert_ary("a transpose of a square", [0.0, 3.0, 6.0, 1.0, 4.0, 7.0, 2.0, 5.0, 8.0],
+             GPU::SFloat.new(3, 3).seq.map { |x| x[col, row] }.to_a.flatten)
+  assert_ary("one coordinate fixed: a row less its first element", [0.0, 1.0, 2.0, 3.0] * 3,
+             img.map { |x| x - x[row, 0] }.to_a.flatten)
+  assert_ary("both fixed: the last element less each", (0...12).map { |v| 11.0 - v },
+             img.map { |x| x[2, 3] - x }.to_a.flatten)
+  # Coordinates are whole numbers: row / 2 is a whole row over floats too.
+  assert_ary("x[row / 2, col / 2] enlarges two times", [0, 0, 1, 1, 0, 0, 1, 1, 4, 4, 5, 5],
+             img.map { |x| x[row / 2, col / 2] }.to_a.flatten)
+  assert_ary("...and a float inside a coordinate is a float", [1.0, 1.0, 1.0, 2.0],
+             a.map { |x| x[int32(index / 2 * 0.75)] }.to_a)
+  # From another array.
+  assert_ary("an Int32 array of coordinates", [4.0, 2.0, 1.0, 1.0],
+             GPU::Int32[3, 1, -5, 0].map2(a) { |i, x| x[i] }.to_a)
+  assert_ary("...broadcast along the rows, and of floats", [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10],
+             GPU.fuse { |x, y| x[row, int32(y)] }.call(img, GPU::SFloat[9, 0, 1, 2]).to_a.flatten)
+end
+
+def test_neighbour_blocks
+  img = GPU::SFloat.new(3, 4).seq
+  flat = (0...12).to_a
+
+  # Loops.
+  want = [0] * 12
+  (-1..1).each do |dr|
+    (-1..1).each { |dc| reference_at(flat, [3, 4], [dr, dc], :reflect).each_with_index { |v, i| want[i] += v } }
+  end
+  box = GPU.fuse(boundary: :reflect) do |x|
+    iterate(0, 3) { |s, i| iterate(s, 3) { |t, j| t + x.at(i - 1, j - 1) } }
+  end
+  got = nil
+  used = dispatches { got = box.call(img) }
+  assert_ary("a 3 x 3 box in two loops", want, got.to_a.flatten)
+  assert_true("...is one dispatch", used == ["fuse"], used.inspect)
+  got = img.map(boundary: :reflect) do |x|
+    [-1, 0, 1].map { |dr| [-1, 0, 1].map { |dc| x.at(dr, dc) } }.flatten.inject { |s, v| s + v }
+  end
+  assert_ary("...and unrolled by Ruby", want, got.to_a.flatten)
+  assert_ary("a neighbour in a loop and after it", [9.0, 12.0, 12.0],
+             GPU::SFloat[1, 3, 4].map { |x| iterate(0, 2) { |s, i| s + x.at(1) } + x.at(1) }.to_a)
+  assert_ary("...before it and in it", [9.0, 12.0, 12.0],
+             GPU::SFloat[1, 3, 4].map { |x| x.at(1) + iterate(0, 2) { |s, i| s + x.at(1) } }.to_a)
+  assert_ary("the neighbour of a loop's result", [4.0, 4.0, 4.0, 4.0],
+             GPU::SFloat[1, 2, 3, 4].map { |x| x.at(iterate(0, 3) { |n, i| n + i }) }.to_a)
+  # A loop of whole numbers is one in an offset, and one of floats among them.
+  got = GPU::SFloat[1, 2, 3, 4].map do |x|
+    n = iterate(0, 2) { |s, i| s + (i + 1) / 2 }
+    x.at(n + 1) + n
+  end
+  assert_ary("a loop in an offset and out of it", [4.5, 5.5, 5.5, 5.5], got.to_a)
+
+  # Conditions, numbers and several arrays.
+  assert_ary("where: a local maximum", [0.0, 1.0, 0.0, 0.0, 1.0],
+             GPU::SFloat[1, 5, 2, 3, 9].map { |x| where((x >= x.at(-1)) & (x >= x.at(1)), 1, 0) }.to_a)
+  step = GPU.fuse { |u, k| u + (u.at(-1) - u * 2 + u.at(1)) * k }
+  rod = step.call(GPU::SFloat[0, 4, 0, 0], 0.25)
+  assert_ary("a heat step, with its coefficient as an argument", [1.0, 2.0, 1.0, 0.0], rod.to_a)
+  assert_ary("...and the next", [1.25, 1.5, 1.0, 0.25], step.call(rod, 0.25).to_a)
+  assert_ary("map2: a neighbour of each", reference_at(flat, [3, 4], [0, 1], :wrap).map { |v| v + 10 },
+             img.map2(GPU::SFloat.new(3, 4).fill(10), boundary: :wrap) { |x, y| x.at(0, 1) + y.at(1, 0) }.to_a.flatten)
+  assert_ary("four arguments, with arity:", [14.0, 4.0, 21.0],
+             GPU.fuse(arity: 4, boundary: :zero) { |*v| v[0].at(1) * v[3] + v[1].at(-1) + v[2] }
+                .call(GPU::SFloat[0, 2, 1], GPU::SFloat[1, 20, 0], GPU::SFloat[4, -2, 1], 5).to_a)
+  assert_ary("four arrays of GPU.kernel", [14.0, 4.0, 21.0],
+             GPU.kernel(boundary: :zero) { |a, b, c, d| a.at(1) * d.at(0) + b.at(-1) + c }
+                .call(GPU::SFloat[0, 2, 1], GPU::SFloat[1, 20, 0], GPU::SFloat[4, -2, 1], GPU::SFloat[5, 5, 5]).to_a)
+
+  # A broadcast array has the neighbours it would have if it were written out
+  # in full.
+  across = GPU::SFloat[1, 2, 3, 4]
+  down = GPU::SFloat.cast([[1], [2], [3]])
+  BOUNDARIES.each do |mode|
+    f = GPU.fuse(boundary: mode, cval: mode == :zero ? 9 : nil) { |x, a, d| x * 0 + a.at(1, -1) * 10 + d.at(1, -1) }
+    p = reference_at([1, 2, 3, 4] * 3, [3, 4], [1, -1], mode, 9)
+    q = reference_at([1] * 4 + [2] * 4 + [3] * 4, [3, 4], [1, -1], mode, 9)
+    assert_ary("#{mode}: neighbours of broadcast arrays", (0...12).map { |i| p[i] * 10 + q[i] },
+               f.call(img, across, down).to_a.flatten)
+  end
+  assert_true("no elements, no neighbours",
+              GPU::SFloat.new(0).map { |x| x.at(1) }.to_a == [] &&
+              GPU::SFloat.new(0, 3).map { |x| x.at(1, 1) }.shape == [0, 3] &&
+              GPU.fuse(boundary: :wrap) { |x| x.at(1, 1) }.call(GPU::SFloat.new(3, 0)).shape == [3, 0])
+end
+
+def test_neighbour_reductions
+  img = GPU::SFloat.new(3, 4).seq
+  variation = GPU.kernel(reduce: :sum) { |x| abs(x.at(0, 1) - x) + abs(x.at(1, 0) - x) }
+  got = nil
+  used = dispatches { got = variation.call(img) }
+  assert_near("reduce: :sum of a stencil", 9.0 + 32, got)
+  assert_true("...is one dispatch", used == ["kernel"], used.inspect)
+  assert_near("reduce: :max", 4.0, GPU.kernel(reduce: :max) { |x| x.at(1, 0) - x }.call(img))
+  assert_near("reduce: :min over several workgroups", -999.0,
+              GPU.kernel(reduce: :min, boundary: :wrap) { |x| x.at(1) - x }.call(GPU::SFloat.new(1000).seq))
+  assert_near("reduce: of a UInt8", 5.0 + 5, GPU.kernel(reduce: :sum) { |x| x.at(1) }.call(GPU::UInt8[1, 5]))
+  assert_near("sum { } with boundary:", 66.0, img.sum(boundary: :wrap) { |x| x.at(1, 1) })
+  assert_near("sum { } with boundary: and cval:", 354.0, img.sum(boundary: :zero, cval: 100) { |x| x.at(0, 1) })
+  assert_ary("sum(axis: 0) { }", [20.0, 23.0, 26.0, 29.0], img.sum(axis: 0) { |x| x.at(1, 0) }.to_a)
+  assert_ary("sum(axis: 1) { }", [6.0 + 300, 18.0 + 300, 30.0 + 300],
+             img.sum(axis: 1, boundary: :zero, cval: 300) { |x| x.at(0, 1) }.to_a)
+  assert_ary("reduce: :max with axis: 1", [3.0, 7.0, 11.0],
+             GPU.kernel(reduce: :max, axis: 1) { |x| x.at(0, 1) }.call(img).to_a)
+  assert_near("axis: 0 of one dimension is a number", 12.5,
+              GPU.kernel(reduce: :sum, axis: 0) { |x| x.at(1) }.call(GPU::SFloat[1, 2, 3.5, 3.5]))
+
+  shape = [3, 4, 5]
+  flat = distinct(60)
+  moved = reference_at(flat, shape, [1, -1, 2], :reflect)
+  want = (0...3).map { |i| (0...5).map { |k| (0...4).inject(0) { |s, j| s + moved[(i * 4 + j) * 5 + k] } } }
+  got = GPU::SFloat.cast(flat).reshape(*shape).sum(axis: 1, boundary: :reflect) { |x| x.at(1, -1, 2) }
+  assert_true("sum(axis: 1) { } of a volume", got.to_a == want, got.to_a.inspect)
+end
+
+def test_neighbour_shaders
+  # The shape is push constants: however many shapes a stencil is called with,
+  # glslangValidator (or the table of precompiled kernels) is asked once.
+  compiled = -> { GPU::Kernel.aot_hits + GPU::Kernel.aot_misses }
+  shapes = [[1, 1], [1, 7], [7, 1], [2, 3], [20, 30]]
+  before = compiled.call
+  f = GPU.fuse { |x| x.at(-1, 1) * 3 - x.at(1, 0) }
+  k = GPU.kernel { |x| x.at(-1, 1) * 3 - x.at(1, 0) }
+  wrong = shapes.reject do |shape|
+    flat = distinct(shape[0] * shape[1])
+    p = reference_at(flat, shape, [-1, 1], :clamp)
+    q = reference_at(flat, shape, [1, 0], :clamp)
+    want = (0...flat.size).map { |i| p[i] * 3 - q[i] }
+    x = GPU::SFloat.cast(flat).reshape(*shape)
+    [f.call(x), k.call(x), x.map { |v| v[row - 1, col + 1] * 3 - v[row + 1, col] }].all? { |r| r.to_a.flatten == want }
+  end
+  assert_true("five shapes, by GPU.fuse, GPU.kernel and map", wrong.empty?, "wrong at #{wrong.inspect}")
+  assert_true("...from one shader of GPU.fuse and one of GPU.kernel", compiled.call - before == 2,
+              "#{compiled.call - before} compiled")
+  n = compiled.call
+  each_length = GPU.fuse(boundary: :reflect) { |x| x.at(3) - x.at(-3) }
+  (1..6).each { |len| each_length.call(GPU::SFloat.new(len).seq) }
+  assert_true("...and one for six lengths of one dimension", compiled.call - n == 1, "#{compiled.call - n} compiled")
+
+  # A row, a column and an element that several terms use are found once.
+  box = GPU.kernel_source { |x| (-1..1).map { |dr| (-1..1).map { |dc| x.at(dr, dc) } }.flatten.inject { |s, v| s + v } }
+  main = box[box.index("void main")..-1]
+  assert_true("a 3 x 3 stencil loads nine elements and finds two rows and two columns",
+              main.split("a[").size - 1 == 9 && main.split("at_clamp(").size - 1 == 4, main)
+  twice = GPU.kernel_source { |x| (x.at(1) - x) * (x.at(1) - x) }
+  assert_true("a neighbour used twice is loaded once", twice.split("a[").size - 1 == 3, twice)   # its declaration too
+
+  # The number of dimensions belongs to the block.
+  k = GPU.kernel { |x| x.at(1, 0) }
+  assert_true("Kernel#ndim: the dimensions of the block's neighbours",
+              k.ndim == 2 && k.variant(1).ndim == 2 && GPU.kernel { |x| x + row }.ndim.nil?,
+              [k.ndim, k.variant(1).ndim].inspect)
+  assert_raise_with("Kernel#ndim= takes the dimensions an array can have", ArgumentError, "0 to 4", "got 5") { k.ndim = 5 }
+  assert_true("an expression with neighbours can be inspected",
+              GPU.fuse(boundary: :zero, cval: 9) { |x| x.at(0, 1) + x[row, 3, boundary: :wrap] }.expr.inspect ==
+              "(+ (at x 0 1 :zero 9) (at x 0 [3] :wrap))",
+              GPU.fuse(boundary: :zero, cval: 9) { |x| x.at(0, 1) + x[row, 3, boundary: :wrap] }.expr.inspect)
+end
+
+def test_neighbour_errors
+  a = GPU::SFloat[1, 2, 3, 4]
+  img = GPU::SFloat.new(3, 4).seq
+
+  # Modes.
+  modes = [":mirror", ":clamp, :zero, :reflect or :wrap"]
+  assert_raise_with("an unknown boundary: in x.at -> ArgumentError", ArgumentError, *modes) do
+    a.map { |x| x.at(1, boundary: :mirror) }
+  end
+  assert_raise_with("...in x[...]", ArgumentError, *modes) { a.map { |x| x[index + 1, boundary: :mirror] } }
+  assert_raise_with("...of GPU.fuse", ArgumentError, *modes) { GPU.fuse(boundary: :mirror) { |x| x } }
+  assert_raise_with("...of GPU.kernel", ArgumentError, *modes) { GPU.kernel(boundary: :mirror) { |x| x } }
+  assert_raise_with("...of GPU.kernel_source", ArgumentError, *modes) { GPU.kernel_source(boundary: :mirror) { |x| x } }
+  assert_raise_with("...of map", ArgumentError, *modes) { a.map(boundary: :mirror) { |x| x } }
+  assert_raise_with("...of map2", ArgumentError, *modes) { a.map2(a, boundary: :mirror) { |x, y| x } }
+  assert_raise_with("...of sum", ArgumentError, *modes) { a.sum(boundary: :mirror) { |x| x } }
+  assert_raise_with("a String is no mode", ArgumentError, "\"wrap\"") { GPU.fuse(boundary: "wrap") { |x| x } }
+  assert_raise_with("nor is nil", ArgumentError, "nil") { GPU.kernel(boundary: nil) { |x| x } }
+  assert_raise_with("cval: with the default boundary: -> ArgumentError", ArgumentError, "cval:", ":zero", ":clamp") do
+    a.map { |x| x.at(1, cval: 5) }
+  end
+  assert_raise_with("cval: with boundary: :wrap -> ArgumentError", ArgumentError, "cval:", ":zero", ":wrap") do
+    GPU.fuse(boundary: :wrap, cval: 5) { |x| x.at(1) }
+  end
+  assert_raise("cval: is a number", TypeError) { a.map { |x| x.at(1, boundary: :zero, cval: "0") } }
+
+  # Dimensions.
+  assert_raise_with("x.at() -> ArgumentError", ArgumentError, "1 to 4", "got 0") { a.map { |x| x.at } }
+  assert_raise_with("five offsets -> ArgumentError", ArgumentError, "1 to 4", "got 5") { a.map { |x| x.at(0, 0, 0, 0, 1) } }
+  assert_raise_with("one offset for [3, 4] in map -> GPU::ShapeError", GPU::ShapeError, "1 dimension", "[3, 4]") do
+    img.map { |x| x.at(1) }
+  end
+  assert_raise_with("two for [4] in map -> GPU::ShapeError", GPU::ShapeError, "2 dimensions", "[4]") do
+    a.map { |x| x[row, col + 1] }
+  end
+  assert_raise_with("three for [3, 4] in GPU.fuse -> GPU::ShapeError", GPU::ShapeError, "3 dimensions", "has 2") do
+    GPU.fuse { |x| x.at(0, 0, 1) }.call(img)
+  end
+  assert_raise("two for [4] in sum -> GPU::ShapeError", GPU::ShapeError) { a.sum { |x| x.at(0, 1) } }
+  assert_raise("two for [4] with axis: -> GPU::ShapeError", GPU::ShapeError) do
+    GPU.kernel(reduce: :sum, axis: 0) { |x| x.at(0, 1) }.call(a)
+  end
+  assert_raise_with("one and two in one block -> ArgumentError", ArgumentError, "in 1 and in 2 dimensions") do
+    GPU.fuse { |x| x.at(1) + x.at(0, 1) }
+  end
+  assert_raise_with("...in two results of one", ArgumentError, "in 2 and in 3 dimensions") do
+    GPU.kernel { |x| [x.at(0, 0, 1), x.at(0, 1)] }
+  end
+  c4 = GPU::SFloat.new(2, 1, 2, 2).seq
+  assert_raise_with("a 4-D neighbour of a complex array -> GPU::ShapeError", GPU::ShapeError, "4 dimensions", "1 to 3") do
+    GPU.kernel(dtypes: GPU::SComplex) { |c| c.at(0, 0, 0, 1) }
+  end
+  assert_raise_with("...in GPU.fuse", GPU::ShapeError, "1 to 3") do
+    GPU.fuse { |c, x| c.at(0, 0, 0, 1) * x }.call(GPU::SComplex.cast([[1, 2], [3, 4]]), c4)
+  end
+
+  # What has neighbours.
+  derived = ["computed expression", "input"]
+  assert_raise_with("a neighbour of x * 2 -> TypeError", TypeError, "(* x 2)", *derived) { a.map { |x| (x * 2).at(1) } }
+  assert_raise_with("(x + 1)[index] -> TypeError", TypeError, "(+ x 1)", *derived) { a.map { |x| (x + 1)[index] } }
+  assert_raise_with("a neighbour of a neighbour -> TypeError", TypeError, "(at x 1 :clamp)", *derived) do
+    a.map { |x| x.at(1).at(1) }
+  end
+  assert_raise_with("a neighbour of the index -> TypeError", TypeError, *derived) { a.map { index.at(1) } }
+  assert_raise_with("...of a loop's value", TypeError, *derived) { a.map { |x| iterate(x, 2) { |v, i| v.at(1) } } }
+  assert_raise_with("...of a number in GPU.fuse", TypeError, "number", "only an array has neighbours") do
+    GPU.fuse { |x, k| x + k.at(1) }.call(a, 2.0)
+  end
+
+  # Offsets and coordinates.
+  assert_raise_with("a Float offset -> TypeError", TypeError, "Integer", "0.5") { a.map { |x| x.at(0.5) } }
+  assert_raise_with("a String offset -> TypeError", TypeError, "Integer") { a.map { |x| x.at("1") } }
+  assert_raise_with("nil is no offset", TypeError, "Integer") { a.map { |x| x[nil] } }
+  assert_raise_with("a float expression -> TypeError", TypeError, "a float", "int32()") { a.map { |x| x.at(x) } }
+  assert_raise_with("...as a coordinate", TypeError, "a float", "int32()") { a.map { |x| x[sqrt(index)] } }
+  assert_raise_with("a complex one -> TypeError", TypeError, "complex") do
+    GPU::SComplex.cast([[1, 2]]).map { |c| c.at(c) }
+  end
+  assert_raise_with("a condition -> TypeError", TypeError, "condition") { a.map { |x| x.at(x > 1) } }
+  assert_raise("an offset beyond 32 bits -> RangeError", RangeError) { a.map { |x| x.at(3_000_000_000) } }
+
+  assert_ary("the arrays are as before", [1.0, 2.0, 3.0, 4.0], a.map { |x| x.at(0) }.to_a)
+end
+
+test_neighbours_1d
+test_neighbours_2d
+test_neighbours_3d_4d
+test_neighbour_dtypes
+test_neighbour_boundaries
+test_neighbour_coordinates
+test_neighbour_blocks
+test_neighbour_reductions
+test_neighbour_shaders
+test_neighbour_errors
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

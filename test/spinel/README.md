@@ -15,6 +15,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `table_test.rb` | A program without a table: its counts, its mode, and its kernels compiled when it runs | Yes |
 | `extensions_test.rb` | 3+ inputs, multi-output `GPU.kernel` and `GPU.fuse`, `axis:` reductions, `sum(axis:)` forwarding, and `GPU::RawKernel` | Yes |
 | `complex_test.rb` | Complex arrays (`GPU::SComplex`) in `GPU.fuse` and `GPU.kernel`: Example 2 cross-power spectrum, `real`/`imag`/`conj`/`abs`/`angle`/`complex`, arithmetic, Smith's division edge cases, broadcasting, multi-output, `iterate`, real-valued reductions, and error checks | Yes |
+| `stencil_test.rb` | Neighbours, `x.at(dr, dc)` and `x[row + dr, col + dc]`, in `GPU.fuse`, `GPU.kernel`, `map`, `map2` and `sum`: the four modes of `boundary:` and `cval:`, in 1 to 4 dimensions and of every dtype, coordinates read from another array, loops, broadcast arrays, reductions, one shader for every shape, the GLSL of 4 kernels, and 22 errors | Yes |
 | `binding_test.rb` | What only the binding for Spinel has: `GPU::KNative`, `GPU::Kernel.wrap`, `#handle`, `#adopt` refusing a second kernel, copies without one, and the finalizer that gives a kernel's pipeline back | No |
 
 This directory is a spin application, because `spin test` runs the programs
@@ -66,7 +67,7 @@ Then, from this directory:
 ```sh
 export PATH=$HOME/spinel/bin:$PATH
 export XDG_CACHE_HOME=$PWD/.cache    # spin's caches, kept apart from other checkouts
-spin test                            # 8/8 passed
+spin test                            # 11/11 passed
 (cd table && spin test)              # 1/1 passed
 ```
 
@@ -95,7 +96,7 @@ core then also collects before every creation of a buffer, so a binding that
 leaves an array or a kernel in use unreachable fails at once:
 
 ```sh
-GPU_CORE_GC_STRESS=1 spin test              # 8/8 passed
+GPU_CORE_GC_STRESS=1 spin test              # 11/11 passed
 (cd table && GPU_CORE_GC_STRESS=1 spin test)  # 1/1 passed
 ```
 
@@ -137,7 +138,8 @@ with `require "gpu_kernel" if RUBY_ENGINE == "spinel"`, so mruby runs them as
 they are and must print the same bytes. From the repository root:
 
 ```sh
-for t in fuse_test kernel_call_test reduce_test errors_test glsl_test memory_test table_test; do
+for t in fuse_test kernel_call_test reduce_test errors_test glsl_test memory_test table_test \
+         extensions_test complex_test stencil_test; do
   <mruby build>/bin/mruby test/spinel/test/$t.rb 2>&1 | diff test/spinel/test/$t.rb.expected -
 done
 ```

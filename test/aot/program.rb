@@ -60,6 +60,22 @@ show "kernel sum", total.(a), total
 typed = GPU.kernel(arity: 2, dtypes: [GPU::UInt8, GPU::SFloat]) { |x, y| x + y }
 show "kernel bf", typed.(u, a).to_a, typed
 
+# Neighbours. The boundary, the call's or the access's own, is in the GLSL,
+# and the shape is not: one kernel serves both arrays.
+def around(x)
+  x.at(-1, 0) + x.at(1, 0) + x.at(0, -1) + x.at(0, 1)
+end
+edge = 0.5
+slope = GPU.fuse(boundary: :zero, cval: edge) { |x| x.at(0, 1) - x.at(0, -1) }
+show "fuse neighbours", slope.(GPU::SFloat.new(2, 3).seq).to_a
+show "fuse neighbours, another shape", slope.(GPU::SFloat.new(3, 2).seq).to_a
+show "fuse neighbours from", slope.signatures
+lap = GPU.kernel(boundary: :wrap) { |x| around(x) - x * 4 }
+show "kernel neighbours f", lap.(GPU::SFloat.new(3, 3).seq).to_a, lap
+show "kernel neighbours b", lap.(GPU::UInt8.new(2, 2).seq).to_a, lap.variant(1)
+show "map neighbours", a.map(boundary: :reflect) { |x| x[index - 2] + x.at(1, boundary: :clamp) }.to_a
+show "sum neighbours", a.sum(boundary: :zero) { |x| abs(x.at(1) - x) }
+
 # map, map2, sum and dot.
 show "map f", a.map { |x| sqrt(x) + 1 }.to_a.map { |v| v.round(3) }
 show "map b", u.map { |x| x * 3 }.to_a
