@@ -33,7 +33,8 @@ if [ "$("$mruby" -e 'puts GPU::Kernel.aot_only?')" = true ]; then
   for mode in auto warn strict; do
     GPU_KERNEL_AOT=$mode "$mruby" "$program" > "$out/only.txt" 2> "$out/only.err"
     [ $? -eq 1 ] && [ "$(grep -c 'the table is damaged' "$out/only.err")" = 1 ] && grep -q 'GPU::CompileError' "$out/only.err" &&
-      grep -q 'the table that holds it is damaged, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1' "$out/only.err"
+      grep -q 'the table that holds it is damaged, and this build cannot compile it now: it was made with GPU_KERNEL_AOT_ONLY=1' "$out/only.err" &&
+      ! grep -q 'is not among' "$out/only.err"
     check "without the run-time compile, $mode: the first damaged kernel raises GPU::CompileError, and says why" $? "$out/only.txt" "$out/only.err"
   done
   finish

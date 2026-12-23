@@ -719,7 +719,7 @@ static gpu_kernel *compile_kernel_full(const char *src, size_t src_len, int inpu
     spv = compiled = glsl_to_spirv(src, src_len, &spv_size);
     if (!spv) return NULL;
 #else
-    if (mode == GPU_KERNEL_AOT_WARN) {
+    if (mode == GPU_KERNEL_AOT_WARN && !damaged) {   /* a damaged one has its line, above */
       fprintf(stderr, "mruby-gpu-kernel: refusing a kernel (%s): it is not among the %lu "
                       "compiled when the program was built, and GPU_KERNEL_AOT_ONLY=1 left the "
                       "run-time compile out of this build\n",

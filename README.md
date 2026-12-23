@@ -1043,9 +1043,9 @@ asks for a tracer that is configured as the device's is.
 
 The table belongs to one version of this gem: when the gem changes the GLSL it prints,
 the table's kernels are no longer found, and they are compiled at run time again (or
-refused, under `strict` and in a build without the run-time compile). A build with `GPU_KERNEL_PRECOMPILE` makes the table again
-whenever the programs, the gem, or one of `GPU_KERNEL_DTYPES`, `GLSLANG`,
-`GPU_KERNEL_TRACER` and `GPU_KERNEL_RUBY` change.
+refused, under `strict` and in a build without the run-time compile). A build with
+`GPU_KERNEL_PRECOMPILE` makes the table again whenever the programs, the gem, or one of
+`GPU_KERNEL_DTYPES`, `GLSLANG`, `GPU_KERNEL_TRACER` and `GPU_KERNEL_RUBY` change.
 
 ### The table
 
