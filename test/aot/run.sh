@@ -56,16 +56,22 @@ without_glslang "$mruby" "$program" > "$out/auto.txt" 2> "$out/auto.err"
 check "the program runs without a GLSL compiler, with no mode set" $? "$out/auto.txt" "$out/auto.err"
 [ ! -s "$out/auto.err" ] && cmp -s "$out/auto.txt" "$out/strict.txt"
 check "auto: the same output, and nothing on stderr" $? "$out/auto.txt" "$out/auto.err"
+without_glslang GPU_CORE_GC_STRESS=1 "$mruby" "$program" > "$out/stress.txt" 2> "$out/stress.err"
+[ $? -eq 0 ] && [ ! -s "$out/stress.err" ] && cmp -s "$out/stress.txt" "$out/auto.txt"
+check "the same with a GC before every creation of a buffer (GPU_CORE_GC_STRESS=1)" $? "$out/stress.txt" "$out/stress.err"
 
 # 4. Kernels the build step cannot see (program.rb --unseen).
 "$mruby" "$program" --unseen > "$out/unseen.txt" 2> "$out/unseen.err"
 check "a kernel that is not in the table is compiled when a compiler is there" $? "$out/unseen.txt" "$out/unseen.err"
-[ "$(grep -c '^unseen: .* (glslang)$' "$out/unseen.txt")" = 2 ] && grep -q '^compiled now: 0$' "$out/unseen.txt" && [ ! -s "$out/unseen.err" ]
+[ "$(grep -c '^unseen: .* (glslang)$' "$out/unseen.txt")" = 4 ] && grep -q '^compiled now: 0$' "$out/unseen.txt" && [ ! -s "$out/unseen.err" ]
 check "auto: it is compiled without a word" $? "$out/unseen.txt" "$out/unseen.err"
 
 GPU_KERNEL_AOT=warn "$mruby" "$program" --unseen > "$out/warn.txt" 2> "$out/warn.err"
 check "warn: the program runs" $? "$out/warn.txt" "$out/warn.err"
-[ "$(grep -c 'mruby-gpu-kernel: compiling a kernel now (GPU.kernel, ' "$out/warn.err")" = 2 ] && cmp -s "$out/warn.txt" "$out/unseen.txt"
+# Two blocks, a reduction along an axis, and a raw kernel.
+now='mruby-gpu-kernel: compiling a kernel now'
+[ "$(grep -c "^$now (GPU.kernel, " "$out/warn.err")" = 2 ] && [ "$(grep -c "^$now (GPU.kernel (reduce: sum, axis), " "$out/warn.err")" = 1 ] &&
+  [ "$(grep -c "^$now (a kernel, " "$out/warn.err")" = 1 ] && [ "$(grep -c . "$out/warn.err")" = 4 ] && cmp -s "$out/warn.txt" "$out/unseen.txt"
 check "warn: stderr names each kernel that was compiled now, and no other" $? "$out/warn.err"
 
 GPU_KERNEL_AOT=strict "$mruby" "$program" --unseen > "$out/refused.txt" 2> "$out/refused.err"
@@ -86,7 +92,34 @@ check "a mode that is none is reported, and taken as auto" $? "$out/bad.err"
 [ $? -eq 0 ] && grep -qx 'ALL SCOPE TESTS PASSED' "$out/scopes.txt"
 check "scopes.rb: the build step compiled what it could tell, and nothing in place of what it could not" $? "$out/scopes.txt" "$out/scopes.err"
 
-# 6. TMPDIR and GLSLANG are passed straight to exec, never through a shell.
+# 6. What the build said: its report names each place that it left to the
+# run-time compile, and why. A table that was made elsewhere
+# (GPU_KERNEL_TABLE) comes without a report.
+aot=$(cd "$(dirname "$mruby")/.." && pwd)/mrbgems/mruby-gpu-kernel/aot
+report="$aot/gpu_kernel_aot_report.txt"
+# left <program> <the place, as the program has it> <the reason>
+left() {
+  line=$(grep -nF -- "$2" "$here/$1" | cut -d: -f1)
+  [ "$(grep -cF -- "$2" "$here/$1")" = 1 ] &&
+    grep -A1 "/$1:$line: " "$report" | grep '^  left to the run-time compile: ' | grep -qF -- "$3" &&
+    grep '^[0-9]* place(s) left to the run-time compile: ' "$report" | grep -qE "[ /]$1:$line(,|\$)"
+  check "report: $1:$line is left to the run-time compile: $3" $? "$report"
+}
+if [ -f "$aot/$(basename "$(cat "$aot/table.choice")")" ]; then
+  axis='axis: is not an Integer written in the source'
+  left program.rb 'GPU.kernel(reduce: :sum, axis: along)' "$axis"
+  left program.rb 'image.sum(axis: along)' "$axis"
+  left scopes.rb 'grid.sum(**how)' 'what it is called with is not written in the source (axis:, '
+  glsl='its GLSL is not a String literal written in the source: it'
+  left program.rb 'GPU::RawKernel.new(SCALE.sub(' "$glsl comes from SCALE.sub("
+  left scopes.rb 'GPU::RawKernel.new(glsl, ' "$glsl reads the local glsl, "
+  left scopes.rb '+= #{seven}.0' "$glsl has #{seven} in it"
+  left scopes.rb 'void main() { nothing; }' "refuses its GLSL: ERROR: line 2: 'nothing' : undeclared identifier"
+else
+  echo "(the table was made elsewhere: there is no report to look at)"
+fi
+
+# 7. TMPDIR and GLSLANG are passed straight to exec, never through a shell.
 s1="$out/sentinel_tmpdir_cmd"
 s2="$out/sentinel_tmpdir_semi"
 s3="$out/sentinel_tmpdir_tick"

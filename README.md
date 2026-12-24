@@ -672,9 +672,10 @@ stencil.call(a, dst, groups: (a.size + 255) / 256, push: [a.size].pack("V"))
   batch as every other kernel.
 - Pipelines are cached in `mruby-gpu-runtime` by `(layout, SPIR-V)`; Ruby `GPU::RawKernel`
   objects are not cached globally and release their pipeline handle when garbage-collected.
-- If the exact GLSL appears in the AOT table it is loaded from there; otherwise
-  `glslangValidator` compiles it at run time (unless `GPU_KERNEL_AOT=strict`, which raises
-  `GPU::CompileError`, as does
+- GLSL that is written out in the program can be
+  [compiled when the program is built](#compiling-kernels-when-the-program-is-built), as a
+  block can. Any other GLSL is compiled by `glslangValidator` at run time (unless
+  `GPU_KERNEL_AOT=strict`, which raises `GPU::CompileError`, as does
   [a build without the run-time compile](#a-build-without-the-run-time-compile)).
 
 ### Two rules
@@ -809,9 +810,10 @@ Several programs in `GPU_KERNEL_PRECOMPILE` are separated by `:`. The programs a
 changed, and they still run with an mruby that was built without this. The build
 
 1. finds the places that make a kernel: `GPU.fuse { }`, `GPU.kernel { }`, `map { }`,
-   `map2 { }`, `sum { }` and `dot` (with [Prism](https://github.com/ruby/prism), in the
-   Ruby that runs `rake`);
-2. traces the blocks to GLSL, with the mruby that is being built;
+   `map2 { }`, `sum { }`, `dot`, `GPU::RawKernel.new(glsl)` and `GPU.raw_kernel(glsl)`
+   (with [Prism](https://github.com/ruby/prism), in the Ruby that runs `rake`);
+2. traces the blocks to GLSL, with the mruby that is being built. A raw kernel's GLSL is
+   taken as it is;
 3. compiles the GLSL to SPIR-V, with `glslangValidator`;
 4. links the SPIR-V into mruby, as a table.
 
@@ -843,7 +845,10 @@ example1/lowpass.rb:13: GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) 
 ```
 
 The report is also kept in the build directory, as
-`mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt`.
+`mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt`. `compiled:` names the kernels of
+a place: a `GPU.fuse` kernel by its [signature](#gpufuse-whole-arrays-broadcast), a raw
+kernel as `raw`, and the others by the letters of the arrays' dtypes, with `/axis` where
+they reduce along one (`f`, `bf`, `f/axis`).
 
 A kernel depends on more than its block: a `GPU.fuse` kernel on the signature of the
 call, the others on the dtypes of the arrays. The build reads those in the source:
@@ -879,8 +884,14 @@ an array whose shape is not is given shapes that go with it, of as many dimensio
 more. Where no shape is written at all, up to two dimensions are tried. A block that reads
 neighbours says how many there are.
 
+The kernel of a reduction along an axis serves every axis, and arrays of two to four
+dimensions. An array of one dimension is reduced to a number instead, by the kernel
+without an axis. With `axis: 0` or `axis: -1`, where the source does not tell how many
+dimensions there are, the build compiles both.
+
 **Which blocks are compiled at build time.** Tracing runs the block, so the build only
-runs blocks that are plain arithmetic:
+runs blocks that are plain arithmetic, and return one expression or an `Array` of them
+(`[x + y, x - y]`):
 
 - operators, numbers, and the kernel's own functions (`sin`, `where`, `iterate`, ...);
 - the [neighbours](#neighbours-stencils) of the block's parameters. A `boundary:`, the
@@ -888,8 +899,8 @@ runs blocks that are plain arithmetic:
 - a local that is assigned exactly once in its scope, as a number written out
   (`cutoff = 0.25`). Which variable a name means is as Ruby has it: a parameter named
   `cutoff` is another variable, and is not followed;
-- a constant that the file assigns exactly once, at the top level and as a number, where
-  the block is outside every `class` and `module` (inside one, the name may mean another
+- a constant that the top level of the file assigns exactly once, as a number, where the
+  block is outside every `class` and `module` (inside one, the name may mean another
   constant);
 - a method that the file defines exactly once, at the top level, made of the same things.
 
@@ -901,13 +912,46 @@ app.rb:79: GPU.kernel { |x| x * third }
 ```
 
 So is a call whose arguments are not written out: `GPU.kernel(**opts) { }`,
-`GPU.kernel(reduce: how) { }`, `a.map(boundary: mode) { }`.
+`GPU.kernel(reduce: how) { }`, `a.map(boundary: mode) { }`. An `axis:` has to be an Integer
+(or `nil`), or a local or a constant that is assigned one exactly once:
+
+```
+app.rb:84: a.sum(axis: k) { |x| x * x }
+  left to the run-time compile: axis: is not an Integer written in the source
+```
 
 Each block is traced by itself, in a run of its own, with only the numbers and methods
 it reads put before it. A block that cannot be traced after all is reported in the same
 way, and does not stop the others.
 
-The build also cannot see a block that is passed on (`GPU.kernel(&blk)`), a kernel made
+**Which GLSL of a raw kernel is compiled at build time.** GLSL that the source has whole:
+
+- a String literal or a heredoc, and several of them side by side or joined with `+`, also
+  with `.freeze`, `.dup`, `.to_s`, `.strip` or `.chomp` after them;
+- a local that is assigned such a String exactly once, and is not changed in place
+  (`glsl << "..."`);
+- a constant that is assigned one in the same way, in the `class` or `module` the call is
+  in or in one around that. A constant of the top level is followed where the call is
+  outside every `class` and `module`.
+
+GLSL that is made when the program runs is left to the run-time compile: with `#{n}` in it,
+changed by another method, read from a file, or given to a method as an argument.
+
+```
+app.rb:91: GPU::RawKernel.new(BLUR.sub("RADIUS", r.to_s), buffers: 2)
+  left to the run-time compile: its GLSL is not a String literal written in the source: it comes from BLUR.sub("RADIUS", r.to_s)
+```
+
+GLSL that `glslangValidator` refuses does not stop the build. The report has the compiler's
+message, and the program raises `GPU::CompileError` where it makes the kernel.
+
+**The places that are left** are named together near the end of the report:
+
+```
+3 place(s) left to the run-time compile: app.rb:79, app.rb:84, app.rb:91
+```
+
+The build cannot see a block that is passed on (`GPU.kernel(&blk)`), a kernel made
 through another name (`g = GPU; g.fuse { }`), and code in files that were not named.
 
 ### Seeing what was not in the table
@@ -998,11 +1042,14 @@ end
 
 **Read [what the build prints](#what-the-build-prints) before you ship such a build.** A
 kernel that the report leaves to the run-time compile raises on the device. The build step
-compiles none of these yet, so they always raise:
+compiles every form of kernel, also those with several outputs, with an `axis:`, and of a
+`GPU::RawKernel`, but only from what the source says. These still need the run-time compile:
 
-- a block with several outputs, `[x + y, x - y]`;
-- a reduction with `axis:`. The report does not name `a.sum(axis: 0) { }`;
-- the GLSL of a `GPU::RawKernel`. The report does not name it either.
+- an `axis:` that is computed, `a.sum(axis: k) { }`. Write the calls out instead,
+  `k == 0 ? a.sum(axis: 0) { |x| x * x } : a.sum(axis: 1) { |x| x * x }`: both are the same
+  kernel in the table, which serves every axis;
+- GLSL that is made when the program runs, `GPU::RawKernel.new(glsl.sub(...), ...)`. A number
+  that changes can be a push constant instead.
 
 To find such kernels before the device does, run the program on the development machine
 with `GPU_KERNEL_AOT=strict`, and an mruby whose table was made from the same programs: it
@@ -1167,7 +1214,9 @@ What each form has:
 
 Both forms print the same GLSL for a block, to the byte, because the float literals come
 from the core (`gpu_kn_float_literal`). So a table traced by mruby serves a Spinel program.
-For a Spinel application:
+The GLSL of a raw kernel is the String as each form reads it, and in a `<<~'GLSL'` heredoc
+they read the line after one that ends with a backslash differently: the table then has a
+kernel for each (`raw` and `raw/prism` in the report). For a Spinel application:
 
 1. Trace its blocks with an mruby that has this gem, and write the table into the
    application's `native/`:
