@@ -103,6 +103,15 @@ if [ -n "$mruby" ]; then
     check "aot_only.rb: stderr has a line for each kernel that warn refused, and nothing else$with" $? "$out/only.err"
   done
 
+  # The build's report names the places that aot_only.rb shows to be refused
+  # in every mode: an axis that is computed, and GLSL that the program makes.
+  report=$gem/aot/gpu_kernel_aot_report.txt
+  for place in 'GPU.kernel(reduce: :max, axis: along)' 'image.sum(axis: along) { |x| x * x - 7 }' 'GPU::RawKernel.new(thrice'; do
+    line=$(grep -nF -- "$place" "$here/aot_only.rb" | cut -d: -f1)
+    grep '^[0-9]* place(s) left to the run-time compile: ' "$report" | grep -qE "[ /]aot_only.rb:$line(,|\$)"
+    check "the build's report names aot_only.rb:$line, $place" $? "$report"
+  done
+
   # A program whose kernels are all in the table, with the mode from outside.
   for mode in auto warn strict; do
     alone GPU_KERNEL_AOT=$mode "$mruby" "$program" > "$out/$mode.txt" 2> "$out/$mode.err"
@@ -112,6 +121,9 @@ if [ -n "$mruby" ]; then
   done
   [ -s "$out/auto.txt" ] && cmp -s "$out/auto.txt" "$out/warn.txt" && cmp -s "$out/auto.txt" "$out/strict.txt"
   check "program.rb prints the same in the three modes" $? "$out/auto.txt" "$out/warn.txt" "$out/strict.txt"
+  alone GPU_CORE_GC_STRESS=1 "$mruby" "$program" > "$out/stress.txt" 2> "$out/stress.err"
+  [ $? -eq 0 ] && [ ! -s "$out/stress.err" ] && cmp -s "$out/stress.txt" "$out/auto.txt"
+  check "program.rb prints the same with GPU_CORE_GC_STRESS=1, and stderr is empty" $? "$out/stress.txt" "$out/stress.err"
   alone GPU_KERNEL_AOT=off "$mruby" "$program" > "$out/off.txt" 2> "$out/off.err"
   [ $? -ne 0 ] && grep -q 'GPU::CompileError' "$out/off.err" && grep -q 'GPU_KERNEL_AOT_ONLY=1' "$out/off.err" &&
     grep -q 'GPU_KERNEL_AOT=off does not use them' "$out/off.err" && grep -q 'program.rb:[0-9]' "$out/off.err"

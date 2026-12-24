@@ -6,7 +6,8 @@
 #
 # The mruby is any build that has mruby-gpu-kernel: it only traces the
 # blocks, which print the same GLSL in mruby as in Spinel (the float
-# literals come from the core in both). glslangValidator must be on PATH, or
+# literals come from the core in both). Where the two do not read the GLSL of a
+# raw kernel alike, the table has both. glslangValidator must be on PATH, or
 # named with GLSLANG=. The report goes to standard error.
 #
 # The table holds no path of this machine, and is committed. Its SPIR-V is

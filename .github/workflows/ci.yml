@@ -151,11 +151,13 @@ jobs:
       - name: Test the table, without a GLSL compiler
         # test/aot/run.sh runs the program with glslangValidator out of reach
         # (PATH is empty and GLSLANG names a file that is not there), and
-        # compares it with the run-time compile.
+        # compares it with the run-time compile. It also looks at the build's
+        # report, which only a build that made its table has.
         shell: bash
         run: |
           test/aot/run.sh "$RUNNER_TEMP/mruby/build/host/bin/mruby" | tee "$RUNNER_TEMP/aot.log"
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/aot.log"
+          grep -q '^PASS report: ' "$RUNNER_TEMP/aot.log"
 
       - name: Test again, with the table in the build
         shell: bash
@@ -172,7 +174,12 @@ jobs:
           report=build/host/mrbgems/mruby-gpu-kernel/aot/gpu_kernel_aot_report.txt
           before=$(tail -1 "$report" | cut -d' ' -f1)
           GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)" | tee "$RUNNER_TEMP/same.log"
-          ! grep -q '^PRECOMPILE' "$RUNNER_TEMP/same.log"     # nothing changed: the table is kept
+          # Nothing changed: the table is kept. Not `! grep`, which cannot fail
+          # a step: bash -e goes on after a command that starts with `!`.
+          if grep -q '^PRECOMPILE' "$RUNNER_TEMP/same.log"; then
+            echo "::error::nothing changed, and yet the build made the table again"
+            exit 1
+          fi
           GPU_KERNEL_DTYPES=f,b GPU_KERNEL_PRECOMPILE="$PROGRAMS" MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
           after=$(tail -1 "$report" | cut -d' ' -f1)
           echo "kernels in the table: $before, and $after with GPU_KERNEL_DTYPES=f,b"

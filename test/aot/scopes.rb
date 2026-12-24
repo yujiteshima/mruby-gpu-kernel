@@ -77,6 +77,7 @@ class Filter
   end
 end
 expect("a constant read inside a class", "glslang", [0.0, 7.0, 14.0, 21.0]) { Filter.run(a) }
+expect("the top level's constant of that name", "table", [1.0, 4.0, 7.0, 10.0]) { a.map { |x| x * GAIN + 1 } }
 
 LEVEL = 2.5
 def level(arr)
@@ -120,6 +121,20 @@ def apply(fused, arr)
 end
 expect("a fused object whose call the tool does not see", "table", [1.0, 2.0, 3.0, 4.0]) do
   apply(GPU.fuse { |x| x + 1 }, a)
+end
+
+# What 16 arguments could be is billions of kinds of call: the build says that
+# there are too many, and does not list them first.
+many = [1.0] * 15
+expect("a call that could be too many kinds of call", "glslang", [1.0, 2.0, 3.0, 4.0]) do
+  GPU.fuse(arity: 16) { |*v| v[0] + v[15] }.call(a, *many)
+end
+expect("an arity: that GPU.kernel refuses does not stop the build", "nothing new", "ArgumentError") do
+  begin
+    GPU.kernel(arity: -1) { |x| x }
+  rescue ArgumentError => e
+    e.class.to_s
+  end
 end
 
 # ---- neighbours, and what is outside the array ----
@@ -168,6 +183,141 @@ A smooth step, written out. A comment like this one has to start its line.
   x * x * (x * -2 + 3)
 end
 expect("a helper method with an =begin comment", "table", [0.0, 1.0, -4.0, -27.0]) { a.map { |x| soft(x) } }
+
+# ---- a block that returns an Array makes several arrays ----
+
+def arrays(results)
+  results.map { |r| r.to_a }
+end
+def around(x)
+  before = x.at(-1)
+  [before - x, x.at(1) - x]      # what a method returns is what the block returns
+end
+expect("an Array from a helper method", "table", [[0.0, -1.0, -1.0, -1.0], [1.0, 1.0, 1.0, 0.0]]) do
+  arrays(GPU.fuse { |x| around(x) }.(a))
+end
+expect("an Array that is kept in a local first", "table", [[4.0, 5.0, 6.0, 7.0], [0.0, 4.0, 8.0, 12.0]]) do
+  arrays(a.map { |x| both = [x + 4, x * 4]; both })
+end
+expect("a block of any number of arrays", "table", [[0.0, 2.0, 4.0, 6.0], [0.0, 0.0, 0.0, 0.0]]) do
+  arrays(GPU.kernel(arity: 2) { |*v| [v[0] + v[1], v[0] - v[1]] }.call(a, a))
+end
+expect("an Array whose element is indexed", "glslang", [5.0, 6.0, 7.0, 8.0]) do
+  GPU.kernel { |x| both = [x + 5, x * 5]; both[0] }.call(a)
+end
+# Pairs are ordinary Ruby: a kernel's block has one parameter for each array.
+expect("an Array's map that returns pairs", "nothing new", [[2, 1], [4, 3]]) do
+  pairs = [[1, 2], [3, 4]].select { |p| p }
+  pairs.map { |k, v| [v, k] }
+end
+
+# ---- axis: is an Integer that the source tells ----
+
+grid = GPU::SFloat.new(2, 3).seq
+across = 1
+AXIS = 0
+expect("axis: a local that is written once", "table", [3.0, 12.0]) { grid.sum(axis: across) { |x| x } }
+expect("axis: a constant", "table", [6.0, 10.0, 14.0]) { grid.sum(axis: AXIS) { |x| x * 2 } }
+expect("axis: nil", "table", 45.0) { grid.sum(axis: nil) { |x| x * 3 } }
+[0].each do |k3|
+  expect("axis: a block's parameter", "glslang", [12.0, 20.0, 28.0]) { grid.sum(axis: k3) { |x| x * 4 } }
+end
+turned = 0
+turned = 1
+expect("axis: a local that is written twice", "glslang", [15.0, 60.0]) { grid.sum(axis: turned) { |x| x * 5 } }
+expect("GPU.kernel(axis:), a local that is written twice", "glslang", [10.0, 25.0]) do
+  GPU.kernel(reduce: :max, axis: turned) { |x| x * 5 }.call(grid)
+end
+how = { axis: 0 }
+expect("sum(**opts)", "glslang", [18.0, 30.0, 42.0]) { grid.sum(**how) { |x| x * 6 } }
+
+# An array of one dimension is reduced to a number, by another kernel. Where
+# the source does not tell how many dimensions there are, both are made.
+def total_along(arr)
+  arr.sum(axis: -1) { |x| x * 7 }
+end
+expect("an axis of an array that may have one dimension", "table", 42.0) { total_along(a) }
+expect("the same, of two dimensions", "table", [21.0, 84.0]) { total_along(grid) }
+def largest
+  GPU.kernel(reduce: :max, axis: 0) { |x| x * 8 }
+end
+expect("a kernel with an axis whose call the tool does not see", "table", [24.0, 32.0, 40.0]) { largest.call(grid) }
+expect("the same, of one dimension", "table", 24.0) { largest.call(a) }
+
+# ---- the GLSL of a raw kernel is what the source has ----
+
+# Each of these kernels adds another number to four elements, in place.
+def add(kernel)
+  out = GPU::SFloat.new(4).seq
+  kernel.call(out, groups: 1)
+  out
+end
+HEAD = <<~GLSL.freeze
+  #version 450
+  layout(local_size_x = 4) in;
+  layout(set = 0, binding = 0) buffer Buf { float v[]; };
+GLSL
+BODY = "void main() { v[gl_GlobalInvocationID.x] += 1.0; }\n"
+expect("GLSL from two constants of the top level", "table", [1.0, 2.0, 3.0, 4.0]) do
+  add(GPU::RawKernel.new(HEAD + BODY, buffers: 1))
+end
+module Raw
+  HEAD = "#version 450\nlayout(local_size_x = 4) in;\n" \
+         "layout(set = 0, binding = 0) buffer Buf { float v[]; };\n"
+  class Two
+    BODY = "void main() { v[gl_GlobalInvocationID.x] += 2.0; }\n"
+    def self.kernel
+      GPU::RawKernel.new(HEAD + BODY, buffers: 1)
+    end
+  end
+  class Three
+    BODY = <<~'GLSL'
+      #define THREE \
+        3.0
+      void main() { v[gl_GlobalInvocationID.x] += THREE; }
+    GLSL
+    def self.kernel
+      GPU.raw_kernel(HEAD + BODY, buffers: 1)
+    end
+  end
+end
+expect("GLSL from the constants of a class and of the module around it", "table", [2.0, 3.0, 4.0, 5.0]) { add(Raw::Two.kernel) }
+expect("GLSL from a constant of the same name in another class", "table", [3.0, 4.0, 5.0, 6.0]) { add(Raw::Three.kernel) }
+FOUR = "#version 450\nlayout(local_size_x = 4) in;\nlayout(set = 0, binding = 0) buffer Buf { float v[]; };\n" \
+       "void main() { v[gl_GlobalInvocationID.x] += 4.0; }\n"
+class Four
+  def self.kernel
+    GPU::RawKernel.new(FOUR, buffers: 1)     # a superclass or another file could give Four one of its own
+  end
+end
+expect("GLSL from a constant of the top level, read inside a class", "glslang", [4.0, 5.0, 6.0, 7.0]) { add(Four.kernel) }
+
+def raw(glsl)
+  GPU::RawKernel.new(glsl, buffers: 1)       # a parameter
+end
+expect("GLSL from a method's parameter", "glslang", [5.0, 6.0, 7.0, 8.0]) { add(raw(HEAD + BODY.sub("1.0", "5.0"))) }
+grown = HEAD + "void main() {\n"
+grown << "  v[gl_GlobalInvocationID.x] += 6.0;\n}\n"
+expect("GLSL from a local that is changed in place", "glslang", [6.0, 7.0, 8.0, 9.0]) do
+  add(GPU::RawKernel.new(grown, buffers: 1))
+end
+seven = 7
+expect("GLSL with a number put into it", "glslang", [7.0, 8.0, 9.0, 10.0]) do
+  add(GPU::RawKernel.new(HEAD + "void main() { v[gl_GlobalInvocationID.x] += #{seven}.0; }\n", buffers: 1))
+end
+by_eight = HEAD + "void main() { v[gl_GlobalInvocationID.x] += 8.0; }\n"
+kept = by_eight
+expect("GLSL from a local, through another one", "table", [8.0, 9.0, 10.0, 11.0]) do
+  add(GPU::RawKernel.new(kept, buffers: 1))
+end
+# glslangValidator refuses this one, when the program is built and when it runs.
+expect("GLSL with an error does not stop the build", "glslang", "GPU::CompileError") do
+  begin
+    GPU::RawKernel.new("#version 450\nvoid main() { nothing; }\n", buffers: 1)
+  rescue GPU::CompileError => e
+    e.class.to_s
+  end
+end
 
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

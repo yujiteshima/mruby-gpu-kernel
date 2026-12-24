@@ -32,7 +32,9 @@ application.
 when it was built. Its program, `table/test/hits_test.rb`, sets the strict
 mode, so each kernel that runs comes from the table, and one that the build
 did not see raises instead of being compiled. It prints the same with no GLSL
-compiler in reach.
+compiler in reach. Its kernels are of every form: of one array and of several,
+of neighbours, `map`, `sum { }`, `dot`, reductions along an axis, and GLSL that
+the program holds.
 
 - `native/gpu_kernel_aot_table.c` is the table, named in its `spin.toml`'s
   `sources`. Its definitions are strong and win over the core's weak default,
@@ -40,7 +42,8 @@ compiler in reach.
 - `make_table.sh /path/to/bin/mruby` writes it again, with
   `tools/aot/gpu-kernel-aot`, from the blocks of `table/test/*_test.rb`. The
   mruby is any build that has this gem: it traces the blocks, which print the
-  same GLSL in mruby as in Spinel. Write the table again when a kernel's GLSL
+  same GLSL in mruby as in Spinel. The GLSL of a raw kernel is in the table as
+  each of the two reads it. Write the table again when a kernel's GLSL
   changes: `hits_test.rb` fails then, under the strict mode. Its SPIR-V is
   what the machine's `glslangValidator` made, so the file also changes with
   the compiler's version. It holds no path of the machine.
