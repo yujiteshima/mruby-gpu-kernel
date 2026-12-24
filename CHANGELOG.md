@@ -2,6 +2,35 @@
 
 All notable changes to `mruby-gpu-kernel` are documented in this file.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- **Complex arrays (`GPU::SComplex`) in `GPU.fuse` and `GPU.kernel`** (#37, `f22ac69`):
+  support 1-D to 3-D `GPU::SComplex` inputs and outputs in traced blocks (mruby, Spinel,
+  and AOT), including `real`, `imag`, `conj`/`conjugate`, `abs` (overflow-safe `hypot`),
+  `angle`, unary `-`, `+ - * /` (precise non-FMA multiply, Smith's division, mixing real
+  arrays and scalars with broadcasting), `==`/`!=`, `where`, `iterate`, multi-output,
+  real-valued reductions, and `complex(re, im)` / `GPU.complex(re, im)`.
+- **Neighbor stencils in traced blocks** (#38, `0e542ec`): read neighboring elements as
+  `x.at(d)` / `x.at(dr, dc)` / `x.at(d0, d1, d2)` or `x[row + dr, col + dc]` (including
+  dynamic integer expressions) in `GPU.fuse`, `GPU.kernel`, `map`, `map2`, and `sum`,
+  with `boundary:` modes `:clamp` (default), `:zero` (`cval:`), `:reflect`, and `:wrap`
+  per call or per access. One compiled shader serves every shape across 1–4D real arrays
+  and 1–3D `GPU::SComplex`. Adds `GPU::Kernel#ndim`, `gpu_kn_set_ndim`, and `gpu_kn_ndim`
+  (Core API `0.2`).
+- **AOT-only builds without `posix_spawnp` (`GPU_KERNEL_AOT_ONLY=1`)** (#39, `ba9e5ca`):
+  compile-time option for mruby, standalone C core, and Spinel builds that omits runtime
+  `glslangValidator` spawning completely (zero `posix_spawn*`, `waitpid`, `pipe`,
+  `mkdtemp`, or `environ` symbol references; compiles for iOS/tvOS/watchOS SDKs). Adds
+  `GPU::Kernel.aot_only?` and `gpu_kn_aot_only()` (Core API `0.3`).
+- **Expanded `tools/aot` precompilation** (#40, `dd30891`): build-time AOT compilation
+  now precompiles multi-output blocks, constant `axis:` reductions, and static
+  `GPU::RawKernel` / `GPU.raw_kernel` GLSL strings (running under `GPU_KERNEL_AOT_ONLY=1`
+  with empty `PATH` and `GLSLANG` in both mruby and Spinel), reports dynamic `axis:` and
+  runtime-constructed GLSL clearly in the build report, and fixes two edge cases in
+  `tools/aot` (`arity: 16` splat explosion and `arity: -1`) plus a CI check bug.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

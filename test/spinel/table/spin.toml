@@ -4,7 +4,7 @@
 # -I <this directory>, where gpu_kernel_aot.h is a copy of src/core's.
 [package]
 name = "gpu_kernel_table_test"
-version = "0.2.0"
+version = "0.4.0"
 sources = ["native/*.c"]
 
 [dependencies]
