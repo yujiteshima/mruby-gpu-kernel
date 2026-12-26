@@ -761,8 +761,8 @@ The only link dependency is the Vulkan loader (`-lvulkan`).
 
 ## Build
 
-Add just this gem. Its dependencies come along: `mruby-gpu-narray`, resolved through
-mgem-list, and `mruby-gpu-runtime`, fetched from GitHub:
+Add just this gem. Its dependencies come along, resolved through mgem-list:
+`mruby-gpu-narray` and `mruby-gpu-runtime`:
 
 ```ruby
 MRuby::Build.new do |conf|

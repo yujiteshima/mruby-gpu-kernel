@@ -11,10 +11,9 @@ MRuby::Gem::Specification.new('mruby-gpu-kernel') do |spec|
   # The GPU is reached only through mruby-gpu-runtime's C API (gpu_runtime.h),
   # so this gem names it as a dependency of its own, although
   # mruby-gpu-narray already brings it. The include path and the Vulkan loader,
-  # the one link dependency, come with it. It is not on mgem-list yet; name the
-  # branch, because mruby clones "master" when none is given and the repository
-  # has only "main".
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+  # the one link dependency, come with it. Resolved from mgem-list unless the
+  # build configuration already lists it (for example from a local path).
+  spec.add_dependency 'mruby-gpu-runtime'
 
   # The core: plain C in src/core/ (gpu_kernel_core.h), with no mruby header
   # (mruby-gpu-runtime's docs/spinel.md), on the runtime's core. The binding

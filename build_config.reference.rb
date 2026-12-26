@@ -1,8 +1,8 @@
 # Reference build_config.rb for mruby-gpu-kernel.
 #
-# Only this gem is listed. Its dependencies are pulled in automatically:
-# mruby-gpu-narray through mgem-list (mruby's official gem catalog), and
-# mruby-gpu-runtime from GitHub.
+# Only this gem is listed. Its dependencies (mruby-gpu-narray and
+# mruby-gpu-runtime) are pulled in automatically through mgem-list
+# (mruby's official gem catalog).
 #
 # Usage:
 #   cd /path/to/mruby
